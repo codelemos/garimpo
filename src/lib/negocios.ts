@@ -5,7 +5,8 @@ import type { Prisma } from "@/generated/prisma/client";
 import { db } from "@/lib/db";
 import { NOME_ETAPA, NOME_MOTIVO, ordemEtapa, type Etapa, type Motivo } from "@/lib/etapas";
 import { pediuParaParar, podeChamar } from "@/lib/nao-chamar";
-import { extrairInstagram, temSiteProprio } from "@/lib/site";
+import { extrairRedeSocial, temSiteProprio } from "@/lib/site";
+import { cidDoLugar, filtroCidPrisma } from "@/lib/rastro";
 import { normalizarNumero, paisDoNumero, variantes } from "@/lib/telefone";
 import { MAX_TEXTO } from "@/lib/whatsapp/contrato";
 
@@ -144,18 +145,17 @@ export async function enriquecerNegocio(id: string, dados: Partial<NovoNegocio>,
 
   const patch: Prisma.NegocioUpdateInput = {};
   const avNovo = typeof dados.avaliacoes === "number" && Number.isFinite(dados.avaliacoes) ? dados.avaliacoes : null;
-  const maisAvaliacoes = avNovo !== null && (atual.avaliacoes === null || avNovo > atual.avaliacoes);
-  if (maisAvaliacoes) patch.avaliacoes = avNovo;
+  if (atual.avaliacoes === null && avNovo !== null) patch.avaliacoes = avNovo;
 
   const notaNova = typeof dados.nota === "number" && Number.isFinite(dados.nota) ? dados.nota : null;
-  if (notaNova !== null && (atual.nota === null || maisAvaliacoes)) patch.nota = notaNova;
+  if (atual.nota === null && notaNova !== null) patch.nota = notaNova;
 
   const siteNovo = dados.site?.trim() || null;
-  if (siteNovo && (!atual.site || (!temSiteProprio(atual.site) && temSiteProprio(siteNovo)))) {
+  if (siteNovo && temSiteProprio(siteNovo) && (!atual.site || !temSiteProprio(atual.site))) {
     patch.site = siteNovo;
   }
 
-  const igNovo = dados.instagram?.trim() || extrairInstagram(dados.site);
+  const igNovo = dados.instagram?.trim() || extrairRedeSocial(dados.site);
   if (!atual.instagram && igNovo) patch.instagram = igNovo;
 
   const fotoNova = dados.foto?.trim() || null;
@@ -190,16 +190,26 @@ export async function criarNegocio(dados: NovoNegocio, autor: Autor): Promise<{ 
   const daqui = ehPais(dados.pais) ? dados.pais : paisAtual();
   const whatsapp = normalizarNumero(dados.whatsapp ?? null, daqui) ?? (dados.whatsapp ? null : normalizarNumero(dados.telefone ?? null, daqui));
   const pais = ehPais(dados.pais) ? dados.pais : (paisDoNumero(whatsapp) ?? daqui);
-  const instagram = dados.instagram?.trim() || extrairInstagram(dados.site);
+  const instagram = dados.instagram?.trim() || extrairRedeSocial(dados.site);
+  const siteProprio = dados.site?.trim() && temSiteProprio(dados.site) ? dados.site.trim() : null;
   const ou: Prisma.NegocioWhereInput[] = [];
   if (dados.placeId) ou.push({ placeId: dados.placeId });
+  const cid = cidDoLugar(dados.placeId, dados.linkMaps);
+  if (cid) ou.push(...filtroCidPrisma(cid));
   const vs = variantes(whatsapp);
   if (vs.length) ou.push({ whatsapp: { in: vs } });
   if (ou.length) {
-    const existe = await db.negocio.findFirst({ where: { OR: ou }, select: { id: true, nome: true } });
+    const candidatos = await db.negocio.findMany({
+      where: { OR: ou },
+      select: { id: true, nome: true, placeId: true, linkMaps: true, whatsapp: true },
+    });
+    const existe =
+      (dados.placeId ? candidatos.find((c) => c.placeId === dados.placeId) : undefined) ??
+      (cid ? candidatos.find((c) => cidDoLugar(c.placeId, c.linkMaps) === cid) : undefined) ??
+      (vs.length ? candidatos.find((c) => c.whatsapp && vs.includes(c.whatsapp)) : undefined);
     if (existe) {
       await enriquecerNegocio(existe.id, { ...dados, instagram });
-      return { negocio: existe, novo: false };
+      return { negocio: { id: existe.id, nome: existe.nome }, novo: false };
     }
   }
   const { produtoEmFoco } = await import("@/lib/produtos");
@@ -220,7 +230,7 @@ export async function criarNegocio(dados: NovoNegocio, autor: Autor): Promise<{ 
       cidade: dados.cidade ?? null,
       categoria: dados.categoria ?? null,
       endereco: dados.endereco ?? null,
-      site: dados.site ?? null,
+      site: siteProprio,
       instagram,
       nota: dados.nota ?? null,
       avaliacoes: dados.avaliacoes ?? null,

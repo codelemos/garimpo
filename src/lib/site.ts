@@ -66,3 +66,14 @@ export function extrairInstagram(url: string | null | undefined): string | null 
   }
   return u.href;
 }
+
+/** Extrai Instagram (@handle ou URL) ou Facebook (URL normalizada) para o campo social do negócio. */
+export function extrairRedeSocial(url: string | null | undefined): string | null {
+  const ig = extrairInstagram(url);
+  if (ig) return ig;
+  const u = normalizarUrl(url);
+  if (!u) return null;
+  const host = u.hostname.replace(/^www\./i, "");
+  if (/(^|\.)(facebook\.com|fb\.com|fb\.me|m\.facebook\.com)$/i.test(host)) return u.href;
+  return null;
+}

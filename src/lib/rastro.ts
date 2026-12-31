@@ -502,8 +502,45 @@ function distanciaM(a: Lugar, b: Lugar) {
   return 2 * 6_371_000 * Math.asin(Math.sqrt(h));
 }
 
+/**
+ * Extrai o CID canônico (inteiro decimal em string) de um lugar:
+ * 1. Fonte canônica: `?cid=<decimal>` no linkMaps.
+ * 2. Fallback hex: segunda metade de `0xAAA:0xBBB` no placeId (ou `!1s0xAAA:0xBBB` no linkMaps).
+ * Nunca tenta decodificar ChIJ.
+ */
+export function cidDoLugar(placeId?: string | null, linkMaps?: string | null): string | null {
+  try {
+    const cidLink = linkMaps?.match(/[?&]cid=(\d+)(?:[&#]|$)/i)?.[1];
+    if (cidLink && /^\d+$/.test(cidLink)) return BigInt(cidLink).toString(10);
+
+    const hex =
+      placeId?.match(/^0x[0-9a-f]+:0x([0-9a-f]+)$/i)?.[1] ??
+      linkMaps?.match(/!1s0x[0-9a-f]+:0x([0-9a-f]+)/i)?.[1];
+    if (hex && /^[0-9a-f]+$/i.test(hex)) return BigInt(`0x${hex}`).toString(10);
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/** Filtros Prisma OR para achar registros pelo CID decimal (linkMaps) ou pela segunda metade hex (placeId). */
+export function filtroCidPrisma(cid: string): Array<{ linkMaps: { contains: string } } | { placeId: { endsWith: string } }> {
+  if (!/^\d+$/.test(cid)) return [];
+  const hex = BigInt(cid).toString(16);
+  const filtros: Array<{ linkMaps: { contains: string } } | { placeId: { endsWith: string } }> = [
+    { linkMaps: { contains: `cid=${cid}` } },
+    { placeId: { endsWith: `:0x${hex}` } },
+  ];
+  const hexUpper = hex.toUpperCase();
+  if (hexUpper !== hex) filtros.push({ placeId: { endsWith: `:0x${hexUpper}` } });
+  return filtros;
+}
+
 export function mesmoLugar(a: Lugar, b: Lugar) {
   if (a.placeId && a.placeId === b.placeId) return true;
+  const cidA = cidDoLugar(a.placeId, a.linkMaps);
+  const cidB = cidDoLugar(b.placeId, b.linkMaps);
+  if (cidA && cidB && cidA === cidB) return true;
   const ta = digitosTelefone(a.telefone, a.pais);
   if (ta && ta === digitosTelefone(b.telefone, b.pais)) return true;
   const na = nomeNormalizado(a.nome);
@@ -539,14 +576,25 @@ export function melhorSite(a: string | null | undefined, b: string | null | unde
 }
 
 export function fundirLugar(a: Lugar, b: Lugar): Lugar {
-  const avA = typeof a.totalAvaliacoes === "number" && Number.isFinite(a.totalAvaliacoes) ? a.totalAvaliacoes : null;
-  const avB = typeof b.totalAvaliacoes === "number" && Number.isFinite(b.totalAvaliacoes) ? b.totalAvaliacoes : null;
+  // Nota: valor não-nulo vence null; quando ambas têm nota, prefere rastro > serper.
+  const aRastro = !!a.fontes?.includes("rastro");
+  const bRastro = !!b.fontes?.includes("rastro");
+  const aSerper = !!a.fontes?.includes("serper");
+  const bSerper = !!b.fontes?.includes("serper");
   const nota =
     a.nota == null
       ? b.nota
-      : b.nota != null && avB != null && (avA == null || avB > avA)
-        ? b.nota
-        : a.nota;
+      : b.nota == null
+        ? a.nota
+        : bRastro && !aRastro
+          ? b.nota
+          : aRastro && !bRastro
+            ? a.nota
+            : aSerper && !bSerper
+              ? a.nota
+              : bSerper && !aSerper
+                ? b.nota
+                : a.nota;
   return {
     placeId: idForte(a.placeId) ? a.placeId : idForte(b.placeId) ? b.placeId : a.placeId ?? b.placeId,
     // O nome da fonte que chegou primeiro (Rastro/Google) vale; o OSM costuma ter variações.

@@ -12,12 +12,23 @@ export const GET = rota(async (req) => {
   const etapa = u.get("etapa");
   const q = u.get("q");
   const limite = Math.min(200, Math.max(1, Number(u.get("limite")) || 50));
-  const negocios = await db.negocio.findMany({
-    where: { ...(etapa && ehEtapa(etapa) ? { etapa } : {}), ...(q ? { OR: [{ nome: contem(q) }, { cidade: contem(q) }] } : {}) },
-    orderBy: { etapaEm: "desc" },
-    take: limite,
-  });
-  return ok({ negocios });
+  const offsetRaw = Number(u.get("offset") ?? u.get("skip") ?? 0);
+  const offset = Number.isFinite(offsetRaw) && offsetRaw >= 0 ? Math.floor(offsetRaw) : 0;
+  const where = {
+    ...(etapa && ehEtapa(etapa) ? { etapa } : {}),
+    ...(q ? { OR: [{ nome: contem(q) }, { cidade: contem(q) }] } : {}),
+  };
+  const [negocios, total] = await Promise.all([
+    db.negocio.findMany({
+      where,
+      // Ordem determinística: desempata sempre por id para offset não repetir nem pular linhas.
+      orderBy: [{ etapaEm: "desc" }, { id: "asc" }],
+      take: limite,
+      skip: offset,
+    }),
+    db.negocio.count({ where }),
+  ]);
+  return ok({ negocios, total, limite, offset });
 });
 
 const opt = z.string().trim().max(400).nullish();

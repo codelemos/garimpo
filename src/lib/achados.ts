@@ -3,7 +3,7 @@ import "server-only";
 import { cidadeMaisPerto } from "@/lib/cidades";
 import { db } from "@/lib/db";
 import { paisAtual, type Pais } from "@/lib/i18n";
-import { digitosTelefone, melhorAvaliacoes, melhorSite, nomeNormalizado, type Lugar, type ResultadoRastro } from "@/lib/rastro";
+import { cidDoLugar, digitosTelefone, filtroCidPrisma, melhorAvaliacoes, melhorSite, nomeNormalizado, type Lugar, type ResultadoRastro } from "@/lib/rastro";
 import { enriquecerNegocio } from "@/lib/negocios";
 import { extrairInstagram } from "@/lib/site";
 
@@ -31,14 +31,24 @@ function coordsDoLink(link: string | null | undefined) {
 
 const juntarCsv = (a: string, b: string[] = []) => [...new Set([...a.split(",").filter(Boolean), ...b])].join(",");
 
-/** Procura o mesmo lugar já guardado por qualquer uma das chaves (o Google pode ter trazido sem telefone antes). */
+/** Procura o mesmo lugar já guardado por qualquer uma das chaves (placeId, CID canônico, telefone ou nome+cidade). */
 async function achadoExistente(l: Lugar, cidade: string) {
-  const ou: { chave?: string; placeId?: string; telefone?: { in: string[] } }[] = [{ chave: chaveDoLugar(l, cidade) }];
+  const ou: Record<string, unknown>[] = [{ chave: chaveDoLugar(l, cidade) }];
   if (l.placeId) ou.push({ placeId: l.placeId });
+  const cid = cidDoLugar(l.placeId, l.linkMaps);
+  if (cid) ou.push(...filtroCidPrisma(cid));
   const tel = digitosTelefone(l.telefone, l.pais);
   if (tel) ou.push({ chave: `t:${tel}` });
   ou.push({ chave: chaveDoNome(l, cidade) });
-  return db.achado.findFirst({ where: { OR: ou } });
+  const achados = await db.achado.findMany({ where: { OR: ou } });
+  if (!achados.length) return null;
+  if (!cid) return achados[0];
+  return (
+    achados.find((a) => a.placeId && l.placeId && a.placeId === l.placeId) ??
+    achados.find((a) => cidDoLugar(a.placeId, a.linkMaps) === cid) ??
+    achados.find((a) => a.chave === chaveDoLugar(l, cidade) || (tel && a.chave === `t:${tel}`) || a.chave === chaveDoNome(l, cidade)) ??
+    null
+  );
 }
 
 /** "R. X, 10 - Cambuí, Campinas - SP, 13024-001" → "Campinas, SP" (o último "Cidade - UF" do endereço). */
@@ -170,20 +180,31 @@ export async function guardarBusca(entrada: { termo: string; cidade: string; pai
   return { buscaId: busca.id, novos };
 }
 
-/** Liga achados aos negócios da esteira (pelo placeId ou pelo telefone). Barato: só olha os ainda sem ligação. */
+/** Liga achados aos negócios da esteira (pelo placeId, CID canônico ou telefone). Barato: só olha os ainda sem ligação. */
 export async function ligarNaEsteira() {
   const soltos = await db.achado.findMany({ where: { negocioId: null }, take: 2000, orderBy: { ultimaVez: "desc" } });
   if (!soltos.length) return;
   const negocios = await db.negocio.findMany({
     // Sem lista de ids na consulta: o SQLite aceita no máximo 999 parâmetros, e a memória do Rastro passa disso.
-    where: { OR: [{ placeId: { not: null } }, { telefone: { not: null } }, { whatsapp: { not: null } }] },
-    select: { id: true, placeId: true, telefone: true, whatsapp: true, pais: true },
+    where: { OR: [{ placeId: { not: null } }, { linkMaps: { not: null } }, { telefone: { not: null } }, { whatsapp: { not: null } }] },
+    select: { id: true, placeId: true, linkMaps: true, telefone: true, whatsapp: true, pais: true },
   });
   const porPlace = new Map(negocios.filter((n) => n.placeId).map((n) => [n.placeId!, n.id]));
+  const porCid = new Map<string, string>();
   const porTel = new Map<string, string>();
-  for (const n of negocios) for (const t of [n.telefone, n.whatsapp]) { const d = digitosTelefone(t, n.pais ?? "BR"); if (d) porTel.set(d, n.id); }
+  for (const n of negocios) {
+    const cid = cidDoLugar(n.placeId, n.linkMaps);
+    if (cid) porCid.set(cid, n.id);
+    for (const t of [n.telefone, n.whatsapp]) { const d = digitosTelefone(t, n.pais ?? "BR"); if (d) porTel.set(d, n.id); }
+  }
   for (const s of soltos) {
-    const negocioId = (s.placeId && porPlace.get(s.placeId)) || (digitosTelefone(s.telefone, s.pais) && porTel.get(digitosTelefone(s.telefone, s.pais)!)) || null;
+    const cid = cidDoLugar(s.placeId, s.linkMaps);
+    const tel = digitosTelefone(s.telefone, s.pais);
+    const negocioId =
+      (s.placeId && porPlace.get(s.placeId)) ||
+      (cid && porCid.get(cid)) ||
+      (tel && porTel.get(tel)) ||
+      null;
     if (negocioId) {
       await db.achado.update({ where: { id: s.id }, data: { negocioId } });
       await enriquecerNegocio(negocioId, {
