@@ -3,9 +3,9 @@ import "server-only";
 import { cidadeMaisPerto } from "@/lib/cidades";
 import { db } from "@/lib/db";
 import { paisAtual, type Pais } from "@/lib/i18n";
-import { cidDoLugar, digitosTelefone, filtroCidPrisma, melhorAvaliacoes, melhorSite, nomeNormalizado, type Lugar, type ResultadoRastro } from "@/lib/rastro";
+import { chaveCanonicaPlace, digitosTelefone, filtroPlacePrisma, melhorAvaliacoes, melhorSite, mesmoPlaceId, nomeNormalizado, type Lugar, type ResultadoRastro } from "@/lib/rastro";
 import { enriquecerNegocio } from "@/lib/negocios";
-import { extrairInstagram } from "@/lib/site";
+import { extrairInstagram, normalizarInstagram } from "@/lib/site";
 
 /**
  * Memória do Rastro: toda busca fica guardada com todos os lugares que trouxe,
@@ -31,21 +31,16 @@ function coordsDoLink(link: string | null | undefined) {
 
 const juntarCsv = (a: string, b: string[] = []) => [...new Set([...a.split(",").filter(Boolean), ...b])].join(",");
 
-/** Procura o mesmo lugar já guardado por qualquer uma das chaves (placeId, CID canônico, telefone ou nome+cidade). */
+/** Procura o mesmo lugar já guardado por chave canônica (ChIJ ↔ hex par ↔ cid), telefone ou nome+cidade. */
 async function achadoExistente(l: Lugar, cidade: string) {
-  const ou: Record<string, unknown>[] = [{ chave: chaveDoLugar(l, cidade) }];
-  if (l.placeId) ou.push({ placeId: l.placeId });
-  const cid = cidDoLugar(l.placeId, l.linkMaps);
-  if (cid) ou.push(...filtroCidPrisma(cid));
+  const ou: Record<string, unknown>[] = [{ chave: chaveDoLugar(l, cidade) }, ...filtroPlacePrisma(l.placeId, l.linkMaps)];
   const tel = digitosTelefone(l.telefone, l.pais);
   if (tel) ou.push({ chave: `t:${tel}` });
   ou.push({ chave: chaveDoNome(l, cidade) });
   const achados = await db.achado.findMany({ where: { OR: ou } });
   if (!achados.length) return null;
-  if (!cid) return achados[0];
   return (
-    achados.find((a) => a.placeId && l.placeId && a.placeId === l.placeId) ??
-    achados.find((a) => cidDoLugar(a.placeId, a.linkMaps) === cid) ??
+    achados.find((a) => mesmoPlaceId(a, l)) ??
     achados.find((a) => a.chave === chaveDoLugar(l, cidade) || (tel && a.chave === `t:${tel}`) || a.chave === chaveDoNome(l, cidade)) ??
     null
   );
@@ -84,6 +79,7 @@ export async function guardarBusca(entrada: { termo: string; cidade: string; pai
       autor: entrada.autor ?? null,
     },
   });
+  const buscaCompleta = !resultado.parcial && Object.keys(resultado.erros).length === 0;
   let novos = 0;
   const vistos = new Set<string>();
   for (const [posicao, achado] of resultado.lugares.entries()) {
@@ -102,7 +98,7 @@ export async function guardarBusca(entrada: { termo: string; cidade: string; pai
           ? l.nota
           : ex.nota;
       const site = melhorSite(ex.site, l.site);
-      const instagram = ex.instagram ?? l.instagram ?? extrairInstagram(l.site) ?? extrairInstagram(ex.site);
+      const instagram = normalizarInstagram(ex.instagram) ?? normalizarInstagram(l.instagram) ?? extrairInstagram(l.site) ?? extrairInstagram(ex.site);
       const foto = ex.foto ?? l.foto ?? null;
       const placeId = ex.placeId && !ex.placeId.startsWith("osm:") ? ex.placeId : l.placeId ?? ex.placeId;
       const categoria = ex.categoria ?? l.categoria;
@@ -130,7 +126,8 @@ export async function guardarBusca(entrada: { termo: string; cidade: string; pai
           ultimaVez: agora,
         },
       });
-      if (ex.negocioId) {
+      // Backfill atômico: só propaga ao negócio já existente quando nenhuma fonte falhou/veio parcial.
+      if (ex.negocioId && buscaCompleta) {
         await enriquecerNegocio(ex.negocioId, {
           placeId,
           categoria,
@@ -158,7 +155,7 @@ export async function guardarBusca(entrada: { termo: string; cidade: string; pai
           endereco: l.endereco,
           telefone: l.telefone,
           site: l.site,
-          instagram: l.instagram ?? extrairInstagram(l.site),
+          instagram: normalizarInstagram(l.instagram) ?? extrairInstagram(l.site),
           foto: l.foto ?? null,
           nota: l.nota,
           avaliacoes: l.totalAvaliacoes,
@@ -190,19 +187,22 @@ export async function ligarNaEsteira() {
     select: { id: true, placeId: true, linkMaps: true, telefone: true, whatsapp: true, pais: true },
   });
   const porPlace = new Map(negocios.filter((n) => n.placeId).map((n) => [n.placeId!, n.id]));
+  const porPar = new Map<string, string>();
   const porCid = new Map<string, string>();
   const porTel = new Map<string, string>();
   for (const n of negocios) {
-    const cid = cidDoLugar(n.placeId, n.linkMaps);
-    if (cid) porCid.set(cid, n.id);
+    const c = chaveCanonicaPlace(n.placeId, n.linkMaps);
+    if (c.par) porPar.set(c.par, n.id);
+    if (c.cid) porCid.set(c.cid, n.id);
     for (const t of [n.telefone, n.whatsapp]) { const d = digitosTelefone(t, n.pais ?? "BR"); if (d) porTel.set(d, n.id); }
   }
   for (const s of soltos) {
-    const cid = cidDoLugar(s.placeId, s.linkMaps);
+    const c = chaveCanonicaPlace(s.placeId, s.linkMaps);
     const tel = digitosTelefone(s.telefone, s.pais);
     const negocioId =
+      (c.par && porPar.get(c.par)) ||
+      (c.cid && porCid.get(c.cid)) ||
       (s.placeId && porPlace.get(s.placeId)) ||
-      (cid && porCid.get(cid)) ||
       (tel && porTel.get(tel)) ||
       null;
     if (negocioId) {

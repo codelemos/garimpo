@@ -5,8 +5,8 @@ import type { Prisma } from "@/generated/prisma/client";
 import { db } from "@/lib/db";
 import { NOME_ETAPA, NOME_MOTIVO, ordemEtapa, type Etapa, type Motivo } from "@/lib/etapas";
 import { pediuParaParar, podeChamar } from "@/lib/nao-chamar";
-import { extrairRedeSocial, temSiteProprio } from "@/lib/site";
-import { cidDoLugar, filtroCidPrisma } from "@/lib/rastro";
+import { extrairInstagram, normalizarInstagram, temSiteProprio } from "@/lib/site";
+import { filtroPlacePrisma, mesmoPlaceId } from "@/lib/rastro";
 import { normalizarNumero, paisDoNumero, variantes } from "@/lib/telefone";
 import { MAX_TEXTO } from "@/lib/whatsapp/contrato";
 
@@ -150,13 +150,21 @@ export async function enriquecerNegocio(id: string, dados: Partial<NovoNegocio>,
   const notaNova = typeof dados.nota === "number" && Number.isFinite(dados.nota) ? dados.nota : null;
   if (atual.nota === null && notaNova !== null) patch.nota = notaNova;
 
-  const siteNovo = dados.site?.trim() || null;
-  if (siteNovo && temSiteProprio(siteNovo) && (!atual.site || !temSiteProprio(atual.site))) {
-    patch.site = siteNovo;
+  const siteNovoProprio = dados.site?.trim() && temSiteProprio(dados.site) ? dados.site.trim() : null;
+  if (atual.site && !temSiteProprio(atual.site)) {
+    // Rede social/link na bio/wa.me nunca fica em `site`: troca por domínio próprio ou limpa para null.
+    patch.site = siteNovoProprio;
+  } else if (!atual.site && siteNovoProprio) {
+    patch.site = siteNovoProprio;
   }
 
-  const igNovo = dados.instagram?.trim() || extrairRedeSocial(dados.site);
-  if (!atual.instagram && igNovo) patch.instagram = igNovo;
+  const igNovo = normalizarInstagram(dados.instagram) ?? extrairInstagram(dados.site);
+  if (atual.instagram && !normalizarInstagram(atual.instagram)) {
+    // URL de outra rede (ex.: Facebook) nunca fica em `instagram`: troca por Instagram válido ou limpa.
+    patch.instagram = igNovo;
+  } else if (!atual.instagram && igNovo) {
+    patch.instagram = igNovo;
+  }
 
   const fotoNova = dados.foto?.trim() || null;
   if (!atual.foto && fotoNova) patch.foto = fotoNova;
@@ -186,16 +194,13 @@ export async function enriquecerNegocio(id: string, dados: Partial<NovoNegocio>,
  * (nunca prospecta o mesmo duas vezes). Quando já existe, aproveita para
  * preencher campos faltantes ou mais ricos vindos de outra fonte.
  */
-export async function criarNegocio(dados: NovoNegocio, autor: Autor): Promise<{ negocio: { id: string; nome: string }; novo: boolean }> {
+export async function criarNegocio(dados: NovoNegocio, autor: Autor, opcoes?: { enriquecer?: boolean }): Promise<{ negocio: { id: string; nome: string }; novo: boolean }> {
   const daqui = ehPais(dados.pais) ? dados.pais : paisAtual();
   const whatsapp = normalizarNumero(dados.whatsapp ?? null, daqui) ?? (dados.whatsapp ? null : normalizarNumero(dados.telefone ?? null, daqui));
   const pais = ehPais(dados.pais) ? dados.pais : (paisDoNumero(whatsapp) ?? daqui);
-  const instagram = dados.instagram?.trim() || extrairRedeSocial(dados.site);
+  const instagram = normalizarInstagram(dados.instagram) ?? extrairInstagram(dados.site);
   const siteProprio = dados.site?.trim() && temSiteProprio(dados.site) ? dados.site.trim() : null;
-  const ou: Prisma.NegocioWhereInput[] = [];
-  if (dados.placeId) ou.push({ placeId: dados.placeId });
-  const cid = cidDoLugar(dados.placeId, dados.linkMaps);
-  if (cid) ou.push(...filtroCidPrisma(cid));
+  const ou: Prisma.NegocioWhereInput[] = filtroPlacePrisma(dados.placeId, dados.linkMaps);
   const vs = variantes(whatsapp);
   if (vs.length) ou.push({ whatsapp: { in: vs } });
   if (ou.length) {
@@ -204,11 +209,10 @@ export async function criarNegocio(dados: NovoNegocio, autor: Autor): Promise<{ 
       select: { id: true, nome: true, placeId: true, linkMaps: true, whatsapp: true },
     });
     const existe =
-      (dados.placeId ? candidatos.find((c) => c.placeId === dados.placeId) : undefined) ??
-      (cid ? candidatos.find((c) => cidDoLugar(c.placeId, c.linkMaps) === cid) : undefined) ??
+      candidatos.find((c) => mesmoPlaceId(c, dados)) ??
       (vs.length ? candidatos.find((c) => c.whatsapp && vs.includes(c.whatsapp)) : undefined);
     if (existe) {
-      await enriquecerNegocio(existe.id, { ...dados, instagram });
+      if (opcoes?.enriquecer !== false) await enriquecerNegocio(existe.id, { ...dados, instagram });
       return { negocio: { id: existe.id, nome: existe.nome }, novo: false };
     }
   }

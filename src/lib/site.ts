@@ -77,3 +77,20 @@ export function extrairRedeSocial(url: string | null | undefined): string | null
   if (/(^|\.)(facebook\.com|fb\.com|fb\.me|m\.facebook\.com)$/i.test(host)) return u.href;
   return null;
 }
+
+/**
+ * Valida e normaliza um valor destinado ao campo `instagram`.
+ * Aceita apenas URL de instagram.com ou @handle simples; rejeita Facebook, wa.me, linktr.ee e demais URLs.
+ */
+export function normalizarInstagram(valor: string | null | undefined): string | null {
+  const limpo = (valor ?? "").trim();
+  if (!limpo) return null;
+  const deUrl = extrairInstagram(limpo);
+  if (deUrl) return deUrl;
+  // Se parece URL ou domínio (tem :// ou ponto com caminho/TLD), não é Instagram: rejeita.
+  if (/^[a-z]+:\/\//i.test(limpo) || /[/?#]/.test(limpo) || /\.[a-z]{2,}(\/|$)/i.test(limpo)) {
+    return null;
+  }
+  const handle = limpo.replace(/^@/, "").replace(/[^a-zA-Z0-9._]/g, "");
+  return handle ? `@${handle}` : null;
+}

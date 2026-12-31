@@ -37,6 +37,8 @@ export const POST = rota(async (req, quem) => {
   let lugares = res.lugares;
   if (d.semSite) lugares = lugares.filter((l) => !temSiteProprio(l.site));
   lugares = lugares.slice(0, d.limite);
+  // Backfill atômico: só enriquece negócio já existente quando nenhuma fonte falhou ou veio parcial.
+  const buscaCompleta = !res.parcial && Object.keys(res.erros).length === 0;
   const autor = { ...autorDe(quem), agente: "RASTRO" };
   const saida = [];
   for (const l of lugares) {
@@ -45,7 +47,7 @@ export const POST = rota(async (req, quem) => {
       continue;
     }
     const onde = d.perto ? ((await cidadeDoLugar(l, pais)) ?? cidade) : cidade;
-    const r = await criarNegocio({ nome: l.nome, telefone: l.telefone, whatsapp: normalizarNumero(l.telefone, pais), cidade: onde, pais, categoria: l.categoria, endereco: l.endereco, site: l.site, instagram: l.instagram ?? null, foto: l.foto ?? null, nota: l.nota, avaliacoes: l.totalAvaliacoes, linkMaps: l.linkMaps, placeId: l.placeId, origem: "rastro" }, autor);
+    const r = await criarNegocio({ nome: l.nome, telefone: l.telefone, whatsapp: normalizarNumero(l.telefone, pais), cidade: onde, pais, categoria: l.categoria, endereco: l.endereco, site: l.site, instagram: l.instagram ?? null, foto: l.foto ?? null, nota: l.nota, avaliacoes: l.totalAvaliacoes, linkMaps: l.linkMaps, placeId: l.placeId, origem: "rastro" }, autor, { enriquecer: buscaCompleta });
     if (r.novo) await registrarEvento({ negocioId: r.negocio.id, ...autor, tipo: "BUSCA", texto: tr("Achado no Maps buscando \"{0}\" em {1}", d.tipo ?? d.nome, cidade) });
     await ligarAchado(l, onde, r.negocio.id);
     saida.push({ ...l, negocioId: r.negocio.id, novo: r.novo });

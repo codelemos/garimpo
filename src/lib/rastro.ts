@@ -503,44 +503,173 @@ function distanciaM(a: Lugar, b: Lugar) {
 }
 
 /**
- * Extrai o CID canônico (inteiro decimal em string) de um lugar:
- * 1. Fonte canônica: `?cid=<decimal>` no linkMaps.
- * 2. Fallback hex: segunda metade de `0xAAA:0xBBB` no placeId (ou `!1s0xAAA:0xBBB` no linkMaps).
- * Nunca tenta decodificar ChIJ.
+ * Decodifica um Google Feature ID (`ChIJ...`) em seu par `(lo, hi)` fixed64 little-endian.
+ * Protobuf: campo 1 length-delimited (0x0A, len) contendo sub-mensagem com campos 1 e 2.
  */
-export function cidDoLugar(placeId?: string | null, linkMaps?: string | null): string | null {
+export function decodificarFeatureId(fid: string): { lo: bigint; hi: bigint } | null {
+  if (!fid || !fid.startsWith("ChIJ")) return null;
   try {
-    const cidLink = linkMaps?.match(/[?&]cid=(\d+)(?:[&#]|$)/i)?.[1];
-    if (cidLink && /^\d+$/.test(cidLink)) return BigInt(cidLink).toString(10);
-
-    const hex =
-      placeId?.match(/^0x[0-9a-f]+:0x([0-9a-f]+)$/i)?.[1] ??
-      linkMaps?.match(/!1s0x[0-9a-f]+:0x([0-9a-f]+)/i)?.[1];
-    if (hex && /^[0-9a-f]+$/i.test(hex)) return BigInt(`0x${hex}`).toString(10);
+    const pad = (4 - (fid.length % 4)) % 4;
+    const buf = Buffer.from(fid + "=".repeat(pad), "base64url");
+    if (buf.length < 2 || buf[0] !== 0x0a) return null;
+    const len = buf[1];
+    if (2 + len > buf.length) return null;
+    const sub = buf.subarray(2, 2 + len);
+    const vals = new Map<number, bigint>();
+    let i = 0;
+    while (i < sub.length) {
+      const tag = sub[i];
+      const fn = tag >> 3;
+      const wt = tag & 7;
+      i += 1;
+      if (wt === 1) {
+        if (i + 8 > sub.length) return null;
+        vals.set(fn, sub.readBigUInt64LE(i));
+        i += 8;
+      } else if (wt === 0) {
+        let v = 0n;
+        let sh = 0n;
+        for (;;) {
+          if (i >= sub.length) return null;
+          const b = sub[i];
+          i += 1;
+          v |= BigInt(b & 0x7f) << sh;
+          sh += 7n;
+          if (!(b & 0x80)) break;
+        }
+        vals.set(fn, v);
+      } else {
+        return null;
+      }
+    }
+    const lo = vals.get(1);
+    const hi = vals.get(2);
+    return lo === undefined || hi === undefined ? null : { lo, hi };
   } catch {
     return null;
   }
-  return null;
 }
 
-/** Filtros Prisma OR para achar registros pelo CID decimal (linkMaps) ou pela segunda metade hex (placeId). */
-export function filtroCidPrisma(cid: string): Array<{ linkMaps: { contains: string } } | { placeId: { endsWith: string } }> {
-  if (!/^\d+$/.test(cid)) return [];
-  const hex = BigInt(cid).toString(16);
-  const filtros: Array<{ linkMaps: { contains: string } } | { placeId: { endsWith: string } }> = [
-    { linkMaps: { contains: `cid=${cid}` } },
-    { placeId: { endsWith: `:0x${hex}` } },
-  ];
-  const hexUpper = hex.toUpperCase();
-  if (hexUpper !== hex) filtros.push({ placeId: { endsWith: `:0x${hexUpper}` } });
+/** Codifica o par `(lo, hi)` de volta para `ChIJ...` (base64url sem padding). */
+export function codificarFeatureId(lo: bigint, hi: bigint): string {
+  const buf = Buffer.alloc(20);
+  buf[0] = 0x0a;
+  buf[1] = 0x12;
+  buf[2] = 0x09;
+  buf.writeBigUInt64LE(lo, 3);
+  buf[11] = 0x11;
+  buf.writeBigUInt64LE(hi, 12);
+  return buf.toString("base64url");
+}
+
+export type ChavePlace = {
+  par: string | null;
+  lo: bigint | null;
+  hi: bigint | null;
+  cid: string | null;
+};
+
+/**
+ * Normalização canônica de placeId:
+ * 1. Se começa com `ChIJ` → decodifica protobuf em `(lo, hi)`.
+ * 2. Se está em `0xAAA:0xBBB` (no placeId ou `!1s...` no linkMaps) → extrai par `(lo, hi)`.
+ * 3. Fallback: `?cid=<decimal>` no linkMaps → apenas `cid` (`hi`).
+ */
+export function chaveCanonicaPlace(placeId?: string | null, linkMaps?: string | null): ChavePlace {
+  const pid = placeId?.trim() ?? "";
+  if (pid.startsWith("ChIJ")) {
+    const d = decodificarFeatureId(pid);
+    if (d) {
+      return { par: `${d.lo}:${d.hi}`, lo: d.lo, hi: d.hi, cid: d.hi.toString(10) };
+    }
+  }
+  const hexMatch =
+    pid.match(/^0x([0-9a-f]+):0x([0-9a-f]+)$/i) ??
+    linkMaps?.match(/!1s0x([0-9a-f]+):0x([0-9a-f]+)/i);
+  if (hexMatch) {
+    try {
+      const lo = BigInt(`0x${hexMatch[1]}`);
+      const hi = BigInt(`0x${hexMatch[2]}`);
+      return { par: `${lo}:${hi}`, lo, hi, cid: hi.toString(10) };
+    } catch {
+      /* cai no fallback cid */
+    }
+  }
+  const cidLink = linkMaps?.match(/[?&]cid=(\d+)(?:[&#]|$)/i)?.[1];
+  if (cidLink && /^\d+$/.test(cidLink)) {
+    try {
+      return { par: null, lo: null, hi: null, cid: BigInt(cidLink).toString(10) };
+    } catch {
+      /* segue null */
+    }
+  }
+  return { par: null, lo: null, hi: null, cid: null };
+}
+
+/** Compatibilidade: retorna apenas o CID decimal canônico. */
+export function cidDoLugar(placeId?: string | null, linkMaps?: string | null): string | null {
+  return chaveCanonicaPlace(placeId, linkMaps).cid;
+}
+
+/** Compara dois lugares pelo identificador canônico (par lo:hi, senão cid, senão string exata). */
+export function mesmoPlaceId(
+  a: { placeId?: string | null; linkMaps?: string | null },
+  b: { placeId?: string | null; linkMaps?: string | null },
+): boolean {
+  const ca = chaveCanonicaPlace(a.placeId, a.linkMaps);
+  const cb = chaveCanonicaPlace(b.placeId, b.linkMaps);
+  if (ca.par && cb.par) return ca.par === cb.par;
+  if (ca.cid && cb.cid) return ca.cid === cb.cid;
+  return !!a.placeId && !!b.placeId && a.placeId === b.placeId;
+}
+
+type FiltroPlace = { placeId: string } | { placeId: { endsWith: string } } | { linkMaps: { contains: string } };
+
+/**
+ * Monta filtros Prisma OR para encontrar o mesmo lugar independente do formato (`ChIJ`, `0xAAA:0xBBB` ou `?cid=`).
+ */
+export function filtroPlacePrisma(placeId?: string | null, linkMaps?: string | null): FiltroPlace[] {
+  const filtros: FiltroPlace[] = [];
+  const vistos = new Set<string>();
+  const add = (f: FiltroPlace) => {
+    const k = JSON.stringify(f);
+    if (!vistos.has(k)) {
+      vistos.add(k);
+      filtros.push(f);
+    }
+  };
+  if (placeId?.trim()) add({ placeId: placeId.trim() });
+  const c = chaveCanonicaPlace(placeId, linkMaps);
+  if (c.lo !== null && c.hi !== null) {
+    add({ placeId: codificarFeatureId(c.lo, c.hi) });
+    const loHex = c.lo.toString(16);
+    const hiHex = c.hi.toString(16);
+    add({ placeId: `0x${loHex}:0x${hiHex}` });
+    add({ placeId: `0x${loHex.toUpperCase()}:0x${hiHex.toUpperCase()}` });
+  }
+  if (c.cid) {
+    const hiHex = BigInt(c.cid).toString(16);
+    add({ linkMaps: { contains: `cid=${c.cid}` } });
+    add({ placeId: { endsWith: `:0x${hiHex}` } });
+    if (hiHex.toUpperCase() !== hiHex) add({ placeId: { endsWith: `:0x${hiHex.toUpperCase()}` } });
+  }
   return filtros;
 }
 
+/** Compatibilidade: filtros Prisma só pelo CID decimal. */
+export function filtroCidPrisma(cid: string): FiltroPlace[] {
+  if (!/^\d+$/.test(cid)) return [];
+  const hiHex = BigInt(cid).toString(16);
+  const f: FiltroPlace[] = [
+    { linkMaps: { contains: `cid=${cid}` } },
+    { placeId: { endsWith: `:0x${hiHex}` } },
+  ];
+  if (hiHex.toUpperCase() !== hiHex) f.push({ placeId: { endsWith: `:0x${hiHex.toUpperCase()}` } });
+  return f;
+}
+
 export function mesmoLugar(a: Lugar, b: Lugar) {
-  if (a.placeId && a.placeId === b.placeId) return true;
-  const cidA = cidDoLugar(a.placeId, a.linkMaps);
-  const cidB = cidDoLugar(b.placeId, b.linkMaps);
-  if (cidA && cidB && cidA === cidB) return true;
+  if (mesmoPlaceId(a, b)) return true;
   const ta = digitosTelefone(a.telefone, a.pais);
   if (ta && ta === digitosTelefone(b.telefone, b.pais)) return true;
   const na = nomeNormalizado(a.nome);
