@@ -7,7 +7,7 @@ FROM base AS build
 COPY package.json package-lock.json ./
 COPY prisma ./prisma
 COPY prisma.config.ts ./
-COPY scripts ./scripts
+COPY sistema ./sistema
 RUN npm ci
 COPY . .
 ARG DATABASE_URL=file:./dados/garimpo.db
