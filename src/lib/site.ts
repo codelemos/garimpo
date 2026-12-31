@@ -50,3 +50,19 @@ export function classificarSite(site: string | null | undefined): ClassificacaoS
 export function temSiteProprio(site: string | null | undefined): boolean {
   return classificarSite(site).tipo === "proprio";
 }
+
+const INSTAGRAM_RESERVADOS = new Set(["p", "reel", "reels", "stories", "explore", "accounts", "tv", "direct", "about", "developer"]);
+
+/** Extrai o @handle (ou URL normalizada) quando o link é do Instagram. */
+export function extrairInstagram(url: string | null | undefined): string | null {
+  const u = normalizarUrl(url);
+  if (!u) return null;
+  const host = u.hostname.replace(/^www\./i, "");
+  if (!/(^|\.)instagram\.com$/i.test(host)) return null;
+  const seg = u.pathname.split("/").filter(Boolean)[0];
+  if (seg && !INSTAGRAM_RESERVADOS.has(seg.toLowerCase())) {
+    const limpo = seg.replace(/^@/, "").replace(/[^a-zA-Z0-9._]/g, "");
+    if (limpo) return `@${limpo}`;
+  }
+  return u.href;
+}

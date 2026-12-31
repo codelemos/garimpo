@@ -42,6 +42,30 @@ model Config {
   atualizadoEm DateTime @updatedAt
 }
 
+/// Conta/número de WhatsApp cadastrado (para provedores multi-conta como Baileys e Evolution).
+model ContaWhatsapp {
+  id             String    @id @default(cuid())
+  /// baileys | evolution
+  provedor       String
+  /// Apelido mostrado no painel (ex.: "Chip 1").
+  nome           String
+  /// Só dígitos, preenchido automaticamente ao conectar.
+  numero         String?
+  /// JSON com dados específicos do provedor (ex.: na Evolution { instancia, url?, apiKey? }, apiKey cifrada).
+  config         String    @default("{}")
+  ativa          Boolean   @default(true)
+  /// Espaçamento individual entre primeiras mensagens.
+  proximoEnvioEm DateTime?
+  /// Último envio por esta conta (usado para desempatar a rotação).
+  ultimoEnvioEm  DateTime?
+  /// JSON individual do aquecedor: { ligado, inicio, numero, feitos }.
+  aquecimento    String?
+  criadoEm       DateTime  @default(now())
+  atualizadoEm   DateTime  @updatedAt
+
+  @@index([provedor, ativa])
+}
+
 /// Um negócio da prospecção: o registro central.
 model Negocio {
   id                 String    @id @default(cuid())
@@ -73,6 +97,7 @@ model Negocio {
   motivoDescarte     String?
   observacoes        String?
   whatsappJid        String?
+  whatsappContaId    String?
   semWhatsapp        Boolean   @default(false)
   respostaAutomatica Boolean   @default(false)
   conversaPausada    Boolean   @default(false)
@@ -90,6 +115,7 @@ model Negocio {
   @@index([placeId])
   @@index([criadoEm])
   @@index([whatsappJid])
+  @@index([whatsappContaId])
   @@index([produtoId])
 }
 
@@ -146,12 +172,15 @@ model Evento {
   /// Marcas suas, só no Garimpo.
   favorita     Boolean   @default(false)
   fixada       Boolean   @default(false)
+  /// Conta/número de WhatsApp por onde esta mensagem saiu ou chegou.
+  whatsappContaId String?
   /// Quando a resposta foi vista no painel (null = nova).
   lidaEm       DateTime?
   criadoEm   DateTime @default(now())
 
   @@index([negocioId, criadoEm])
   @@index([tipo, lidaEm])
+  @@index([whatsappContaId, criadoEm])
   @@index([criadoEm])
 }
 
@@ -341,15 +370,17 @@ model MarcaConversa {
 model ConversaAvulsa {
   id           String   @id @default(cuid())
   /// JID do WhatsApp (ou número, na Meta e na Z-API).
-  jid          String   @unique
-  telefone     String?
-  nome         String?
-  naoLidas     Int      @default(0)
-  ultimaEm     DateTime @default(now())
-  criadoEm     DateTime @default(now())
-  mensagens    MensagemAvulsa[]
+  jid             String   @unique
+  whatsappContaId String?
+  telefone        String?
+  nome            String?
+  naoLidas        Int      @default(0)
+  ultimaEm        DateTime @default(now())
+  criadoEm        DateTime @default(now())
+  mensagens       MensagemAvulsa[]
 
   @@index([ultimaEm])
+  @@index([whatsappContaId])
 }
 
 model MensagemAvulsa {
@@ -382,8 +413,9 @@ model MensagemAvulsa {
   /// Marcas suas, só no Garimpo.
   favorita     Boolean   @default(false)
   fixada       Boolean   @default(false)
-  automatica   Boolean        @default(false)
-  criadoEm     DateTime       @default(now())
+  automatica      Boolean        @default(false)
+  whatsappContaId String?
+  criadoEm        DateTime       @default(now())
 
   @@index([conversaId, criadoEm])
 }
@@ -399,12 +431,14 @@ model Ligacao {
   video     Boolean   @default(false)
   grupo     Boolean   @default(false)
   /// TOCANDO | ATENDIDA | RECUSADA | PERDIDA
-  estado    String    @default("TOCANDO")
-  vistaEm   DateTime?
-  em        DateTime  @default(now())
+  estado          String    @default("TOCANDO")
+  whatsappContaId String?
+  vistaEm         DateTime?
+  em              DateTime  @default(now())
 
   @@index([jid, em])
   @@index([telefone])
+  @@index([whatsappContaId])
   @@index([estado, em])
 }
 
@@ -590,6 +624,8 @@ model Achado {
   endereco    String?
   telefone    String?
   site        String?
+  instagram   String?
+  foto        String?
   nota        Float?
   avaliacoes  Int?
   linkMaps    String?

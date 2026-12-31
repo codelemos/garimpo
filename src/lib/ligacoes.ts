@@ -35,7 +35,7 @@ export async function registrarLigacao(l: LigacaoRecebida) {
   if (ja && (ja.estado === "ATENDIDA" || ja.estado === "RECUSADA" || ja.estado === l.estado)) return;
   if (ja) await db.ligacao.update({ where: { id: l.id }, data: { estado: l.estado } });
   // Fim de uma ligação que não vimos começar: não dá para saber de quem foi nem se era sua.
-  else if (l.estado === "TOCANDO" || l.estado === "PERDIDA") await db.ligacao.create({ data: { id: l.id, de: l.de, jid: l.destino, telefone: l.telefone, nome: nomeReal(l.nome), video: l.video, grupo: l.grupo, estado: l.estado, em: l.em } });
+  else if (l.estado === "TOCANDO" || l.estado === "PERDIDA") await db.ligacao.create({ data: { id: l.id, de: l.de, jid: l.destino, whatsappContaId: l.contaId ?? null, telefone: l.telefone, nome: nomeReal(l.nome), video: l.video, grupo: l.grupo, estado: l.estado, em: l.em } });
   else return;
   const lig = ja ?? { id: l.id, jid: l.destino, telefone: l.telefone, nome: nomeReal(l.nome), video: l.video };
 
@@ -61,7 +61,7 @@ async function subirConversa(l: Ligacao, em: Date) {
 export async function recusar(id: string) {
   const l = await db.ligacao.findUnique({ where: { id } });
   if (!l || l.estado !== "TOCANDO") throw new Error(tr("Esta ligação já terminou."));
-  const c = await whatsapp();
+  const c = await whatsapp(l.whatsappContaId);
   if (!c?.recusarLigacao) throw new Error(tr("O provedor ligado não recusa ligação."));
   await c.recusarLigacao({ id: l.id, de: l.de });
   await db.ligacao.update({ where: { id }, data: { estado: "RECUSADA", vistaEm: new Date() } });

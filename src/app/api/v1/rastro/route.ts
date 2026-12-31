@@ -45,7 +45,7 @@ export const POST = rota(async (req, quem) => {
       continue;
     }
     const onde = d.perto ? ((await cidadeDoLugar(l, pais)) ?? cidade) : cidade;
-    const r = await criarNegocio({ nome: l.nome, telefone: l.telefone, whatsapp: normalizarNumero(l.telefone, pais), cidade: onde, pais, categoria: l.categoria, endereco: l.endereco, site: l.site, nota: l.nota, avaliacoes: l.totalAvaliacoes, linkMaps: l.linkMaps, placeId: l.placeId, origem: "rastro" }, autor);
+    const r = await criarNegocio({ nome: l.nome, telefone: l.telefone, whatsapp: normalizarNumero(l.telefone, pais), cidade: onde, pais, categoria: l.categoria, endereco: l.endereco, site: l.site, instagram: l.instagram ?? null, foto: l.foto ?? null, nota: l.nota, avaliacoes: l.totalAvaliacoes, linkMaps: l.linkMaps, placeId: l.placeId, origem: "rastro" }, autor);
     if (r.novo) await registrarEvento({ negocioId: r.negocio.id, ...autor, tipo: "BUSCA", texto: tr("Achado no Maps buscando \"{0}\" em {1}", d.tipo ?? d.nome, cidade) });
     await ligarAchado(l, onde, r.negocio.id);
     saida.push({ ...l, negocioId: r.negocio.id, novo: r.novo });

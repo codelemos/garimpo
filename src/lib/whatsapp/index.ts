@@ -11,6 +11,7 @@ import { zapi } from "@/lib/whatsapp/zapi";
 
 export * from "@/lib/whatsapp/contrato";
 export { WhatsappIndisponivel } from "@/lib/whatsapp/comum";
+export { provedorSuportaMultiplas, rotuloConta, type SituacaoConta } from "@/lib/whatsapp/contas";
 
 const FABRICAS: Record<string, (v: Valores) => ClienteWhatsapp> = { baileys, evolution, meta, zapi };
 
@@ -20,10 +21,16 @@ export function clienteDe(provedor: string, v: Valores): ClienteWhatsapp {
   return f(v);
 }
 
-/** O cliente do provedor ligado em Conexões; null se nenhum está ligado. */
-export async function whatsapp(): Promise<ClienteWhatsapp | null> {
+/** O cliente do provedor ligado em Conexões (ou da conta específica em provedores multi-conta); null se nenhum está ligado. */
+export async function whatsapp(contaId?: string | null): Promise<ClienteWhatsapp | null> {
   const a = await ativo("whatsapp");
   if (!a) return null;
+  const { provedorSuportaMultiplas, clienteDaConta, garantirContaPadrao } = await import("@/lib/whatsapp/contas");
+  if (provedorSuportaMultiplas(a.id)) {
+    if (contaId) return clienteDaConta(contaId);
+    const padrao = await garantirContaPadrao(a.id);
+    if (padrao) return clienteDaConta(padrao.id);
+  }
   return FABRICAS[a.id]?.(a.valores) ?? null;
 }
 
@@ -34,8 +41,32 @@ export async function servicoAutorizado(req: Request) {
   return !!token && iguais(req.headers.get("x-whatsapp-token") ?? "", token);
 }
 
-export async function situacaoWhatsapp(): Promise<Situacao> {
-  const c = await whatsapp();
+export async function situacaoWhatsapp(contaId?: string | null): Promise<Situacao> {
+  const a = await ativo("whatsapp");
+  if (!a) return { provedor: null, estado: "sem_configuracao", qr: null, numero: null };
+  const { provedorSuportaMultiplas, clienteDaConta, situacoesContas } = await import("@/lib/whatsapp/contas");
+  if (provedorSuportaMultiplas(a.id)) {
+    if (contaId) {
+      const c = await clienteDaConta(contaId);
+      return c ? c.situacao() : { provedor: a.id, estado: "sem_configuracao", qr: null, numero: null };
+    }
+    const lista = await situacoesContas(a.id);
+    if (lista.length === 1) return lista[0].situacao;
+    if (lista.length > 1) {
+      const conectadas = lista.filter((x) => x.situacao.estado === "conectado");
+      if (conectadas.length) {
+        return {
+          ...conectadas[0].situacao,
+          detalhe: tr("{0} de {1} números conectados", conectadas.length, lista.length),
+        };
+      }
+      return {
+        ...lista[0].situacao,
+        detalhe: tr("0 de {0} números conectados", lista.length),
+      };
+    }
+  }
+  const c = FABRICAS[a.id]?.(a.valores) ?? null;
   if (!c) return { provedor: null, estado: "sem_configuracao", qr: null, numero: null };
   return c.situacao();
 }

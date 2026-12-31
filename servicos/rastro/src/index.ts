@@ -22,7 +22,7 @@ const MAX_PER_HOUR = Number(process.env.RASTRO_LIMITE_HORA) || 20;
 const MAX_RESULTS = Math.min(20, Number(process.env.RASTRO_MAX_RESULTADOS) || 20);
 const MAX_BODY_BYTES = 10_000;
 
-type Lugar = { placeId: string | null; nome: string; endereco: string | null; nota: number | null; totalAvaliacoes: number | null; site: string | null; telefone: string | null; linkMaps: string | null; categoria: string | null; latitude: number | null; longitude: number | null };
+type Lugar = { placeId: string | null; nome: string; endereco: string | null; nota: number | null; totalAvaliacoes: number | null; site: string | null; telefone: string | null; foto: string | null; linkMaps: string | null; categoria: string | null; latitude: number | null; longitude: number | null };
 
 /** Onde procurar e em que língua abrir o Maps. Sem isso (painel antigo), Brasil. */
 const lugarSchema = { pais: z.string().regex(/^[A-Z]{2}$/).default("BR"), idioma: z.enum(["pt-BR", "en", "es"]).default("pt-BR") };
@@ -43,7 +43,7 @@ class HttpError extends Error {
 }
 
 function toLugar(lead: MapsLead): Lugar {
-  return { placeId: lead.externalId ?? null, nome: lead.companyName, endereco: lead.address ?? null, nota: lead.rating ?? null, totalAvaliacoes: lead.reviewsCount ?? null, site: lead.website ?? null, telefone: lead.phone ?? null, linkMaps: lead.mapsUrl ?? null, categoria: lead.category ?? null, latitude: lead.latitude ?? null, longitude: lead.longitude ?? null };
+  return { placeId: lead.externalId ?? null, nome: lead.companyName, endereco: lead.address ?? null, nota: lead.rating ?? null, totalAvaliacoes: lead.reviewsCount ?? null, site: lead.website ?? null, telefone: lead.phone ?? null, foto: lead.photoUrl ?? null, linkMaps: lead.mapsUrl ?? null, categoria: lead.category ?? null, latitude: lead.latitude ?? null, longitude: lead.longitude ?? null };
 }
 
 // ---- Limite de 20 buscas por hora (janela deslizante, conta no momento em que a busca é aceita) ----

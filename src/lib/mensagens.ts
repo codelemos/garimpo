@@ -16,13 +16,13 @@ import { MAX_TEXTO, whatsapp, type Entrega, type Mudanca } from "@/lib/whatsapp"
  * outro lado muda nela. Vale igual para a esteira (Evento) e para as avulsas (MensagemAvulsa).
  */
 
-type Achada = { id: string; tabela: "evento" | "avulsa"; alvo: Alvo; destino: string | null; externoId: string | null; deMim: boolean; texto: string; midia: string | null; midiaArquivo: string | null; transcricao: string | null; entrega: string | null; reacoes: string | null; apagadaEm: Date | null; vistaUnica: boolean; cartao: string | null; em: Date };
+type Achada = { id: string; tabela: "evento" | "avulsa"; alvo: Alvo; destino: string | null; contaId: string | null; externoId: string | null; deMim: boolean; texto: string; midia: string | null; midiaArquivo: string | null; transcricao: string | null; entrega: string | null; reacoes: string | null; apagadaEm: Date | null; vistaUnica: boolean; cartao: string | null; em: Date };
 
 async function achar(onde: { id: string } | { externoId: string }): Promise<Achada | null> {
-  const e = await db.evento.findFirst({ where: { ...onde, tipo: { in: ["MENSAGEM_ENVIADA", "RESPOSTA_RECEBIDA"] } }, include: { negocio: { select: { whatsappJid: true } } } });
-  if (e) return { ...e, tabela: "evento", alvo: { negocioId: e.negocioId }, destino: e.negocio.whatsappJid, deMim: e.tipo === "MENSAGEM_ENVIADA", em: e.criadoEm };
-  const a = await db.mensagemAvulsa.findFirst({ where: onde, include: { conversa: { select: { jid: true } } } });
-  return a && { ...a, tabela: "avulsa", alvo: { conversaId: a.conversaId }, destino: a.conversa.jid, em: a.criadoEm };
+  const e = await db.evento.findFirst({ where: { ...onde, tipo: { in: ["MENSAGEM_ENVIADA", "RESPOSTA_RECEBIDA"] } }, include: { negocio: { select: { whatsappJid: true, whatsappContaId: true } } } });
+  if (e) return { ...e, tabela: "evento", alvo: { negocioId: e.negocioId }, destino: e.negocio.whatsappJid, contaId: e.whatsappContaId ?? e.negocio.whatsappContaId, deMim: e.tipo === "MENSAGEM_ENVIADA", em: e.criadoEm };
+  const a = await db.mensagemAvulsa.findFirst({ where: onde, include: { conversa: { select: { jid: true, whatsappContaId: true } } } });
+  return a && { ...a, tabela: "avulsa", alvo: { conversaId: a.conversaId }, destino: a.conversa.jid, contaId: a.whatsappContaId ?? a.conversa.whatsappContaId, em: a.criadoEm };
 }
 
 type Dados = { texto?: string; midia?: null; midiaArquivo?: null; transcricao?: null; entrega?: string; vistaEm?: Date; reacoes?: string | null; editadaEm?: Date; apagadaEm?: Date; cartao?: null; favorita?: boolean; fixada?: boolean };
@@ -79,7 +79,7 @@ async function preparar(id: string, robo: boolean) {
   if (!m.externoId || !m.destino) throw new NaoDa(tr("Esta mensagem não está no WhatsApp."));
   if (m.apagadaEm) throw new NaoDa(tr("Esta mensagem foi apagada."));
   await conferirAlvo(m.alvo, robo);
-  const c = await whatsapp();
+  const c = await whatsapp(m.contaId);
   if (!c) throw new NaoDa(tr("Nenhum WhatsApp ligado. Escolha um em Conexões."));
   return { m, c, destino: m.destino, ref: { id: m.externoId, deMim: m.deMim } };
 }
@@ -209,9 +209,9 @@ export async function decidirPedido(id: string, enviar: boolean, autor: Autor) {
 }
 
 /** Ao abrir a conversa: confirma a leitura no WhatsApp, se você ligou isso em Ajustes. */
-export async function confirmarLeitura(destino: string | null, externos: (string | null)[]) {
+export async function confirmarLeitura(destino: string | null, externos: (string | null)[], contaId?: string | null) {
   const ids = externos.filter((x): x is string => !!x).slice(-50);
   if (!destino || !ids.length || !(await configConversa()).confirmarLeitura) return;
-  const c = await whatsapp();
+  const c = await whatsapp(contaId);
   await c?.marcarLidas?.(destino, ids).catch((e) => console.error("[leitura]", e instanceof Error ? e.message : e));
 }

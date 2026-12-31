@@ -183,8 +183,8 @@ async function garimpar(cfg: ConfigPiloto, agora: Date) {
   const aprendido = (await oQueFunciona(agora)).mensagem;
   for (const a of lista) {
     if (falta <= 0) break;
-    const lugar: Lugar = { placeId: a.placeId, nome: a.nome, endereco: a.endereco, nota: a.nota, totalAvaliacoes: a.avaliacoes, site: a.site, telefone: a.telefone, linkMaps: a.linkMaps, categoria: a.categoria, latitude: a.latitude, longitude: a.longitude };
-    const r = await criarNegocio({ nome: a.nome, telefone: a.telefone, whatsapp: normalizarNumero(a.telefone, a.pais), cidade: a.cidade, pais: a.pais, categoria: a.categoria, endereco: a.endereco, site: a.site, nota: a.nota, avaliacoes: a.avaliacoes, linkMaps: a.linkMaps, placeId: a.placeId, origem: "piloto", produtoId: produto.id }, AUTOR);
+    const lugar: Lugar = { placeId: a.placeId, nome: a.nome, endereco: a.endereco, nota: a.nota, totalAvaliacoes: a.avaliacoes, site: a.site, instagram: a.instagram, foto: a.foto, telefone: a.telefone, linkMaps: a.linkMaps, categoria: a.categoria, latitude: a.latitude, longitude: a.longitude };
+    const r = await criarNegocio({ nome: a.nome, telefone: a.telefone, whatsapp: normalizarNumero(a.telefone, a.pais), cidade: a.cidade, pais: a.pais, categoria: a.categoria, endereco: a.endereco, site: a.site, instagram: a.instagram, foto: a.foto, nota: a.nota, avaliacoes: a.avaliacoes, linkMaps: a.linkMaps, placeId: a.placeId, origem: "piloto", produtoId: produto.id }, AUTOR);
     await ligarAchado(lugar, a.cidade ?? "", r.negocio.id);
     if (!r.novo) continue;
     falta--;

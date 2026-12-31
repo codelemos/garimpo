@@ -153,18 +153,36 @@ export async function salvarTrava<K extends IdTrava>(id: K, dados: Partial<Trava
   return (await lerTravas())[id];
 }
 
-/** Guarda o número que está aquecendo. Trocou de número: recomeça do dia 1 e devolve true. */
-export async function conferirNumeroAquecido(numero: string | null) {
+/** Guarda o número que está aquecendo (por conta quando multi-conta). Trocou de número: recomeça do dia 1 e devolve true. */
+export async function conferirNumeroAquecido(numero: string | null, contaId?: string | null) {
   const atual = numero?.replace(/\D/g, "");
+  if (!atual) return false;
+  if (contaId) {
+    const { lerAquecimentoConta, salvarAquecimentoConta } = await import("@/lib/aquecimento");
+    const aq = await lerAquecimentoConta(contaId);
+    if (!aq.ligado || aq.numero === atual) return false;
+    const trocou = !!aq.numero;
+    await salvarAquecimentoConta(contaId, { ligado: true, numero: atual, inicio: trocou ? hojeLocal() : aq.inicio, feitos: trocou ? [] : aq.feitos });
+    return trocou;
+  }
   const x = await lerExtras();
-  if (!atual || !x.aquecimento.ligado || x.aquecimento.numero === atual) return false;
+  if (!x.aquecimento.ligado || x.aquecimento.numero === atual) return false;
   const trocou = !!x.aquecimento.numero;
   await gravarExtras({ ...x, aquecimento: { ligado: true, numero: atual, inicio: trocou ? hojeLocal() : x.aquecimento.inicio, feitos: trocou ? [] : x.aquecimento.feitos } });
   return trocou;
 }
 
-/** Marca ou desmarca um passo da jornada do aquecedor. */
-export async function marcarPassoAquecimento(tarefa: string, feito: boolean) {
+/** Marca ou desmarca um passo da jornada do aquecedor (por conta quando informado). */
+export async function marcarPassoAquecimento(tarefa: string, feito: boolean, contaId?: string | null) {
+  if (contaId) {
+    const { lerAquecimentoConta, salvarAquecimentoConta } = await import("@/lib/aquecimento");
+    const aq = await lerAquecimentoConta(contaId);
+    const feitos = new Set(aq.feitos);
+    if (feito) feitos.add(tarefa);
+    else feitos.delete(tarefa);
+    await salvarAquecimentoConta(contaId, { ...aq, feitos: [...feitos] });
+    return;
+  }
   const x = await lerExtras();
   const feitos = new Set(x.aquecimento.feitos);
   if (feito) feitos.add(tarefa);

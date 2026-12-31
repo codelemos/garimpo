@@ -14,6 +14,8 @@ export type Pista = {
   endereco: string | null;
   telefone: string | null;
   site: string | null;
+  instagram: string | null;
+  foto: string | null;
   nota: number | null;
   totalAvaliacoes: number | null;
   linkMaps: string | null;
@@ -84,6 +86,8 @@ export async function carregarOportunidades(filtro: { cidade?: string; buscaId?:
       endereco: a.endereco,
       telefone: a.telefone,
       site: a.site,
+      instagram: a.instagram,
+      foto: a.foto,
       nota: a.nota,
       totalAvaliacoes: a.avaliacoes,
       linkMaps: a.linkMaps,

@@ -16,6 +16,7 @@ import { db } from "@/lib/db";
 import { inicioDoDia } from "@/lib/regras";
 import { exigirUsuario } from "@/lib/sessao";
 import { dentroDoHorario, lerTravas, type IdTrava } from "@/lib/travas";
+import { listarContas } from "@/lib/whatsapp/contas";
 
 export const metadata = { get title() { return tr("Travas"); } };
 
@@ -58,13 +59,15 @@ const sempre = () => [tr("Lista negra"), tr("Pediu para parar"), tr("Pediu uma p
 
 export default async function PaginaTravas() {
   await exigirUsuario();
-  const [t, hoje, iaHoje, usd, precos] = await Promise.all([
+  const [t, hoje, iaHoje, usd, precos, contasWa] = await Promise.all([
     lerTravas(),
     enviosDeHoje(),
     db.evento.count({ where: { porIa: true, tipo: "MENSAGEM_ENVIADA", criadoEm: { gte: inicioDoDia() } } }),
     gastoDeHojeUsd(),
     lerPrecos(),
+    listarContas(),
   ]);
+  const ativasWa = contasWa.filter((c) => c.ativa).length;
   const gastoReais = usd * cotacao(precos);
   const ligadas = Object.values(t).filter((x) => x.ligado).length;
   const noHorario = dentroDoHorario(t.horario);
@@ -81,12 +84,12 @@ export default async function PaginaTravas() {
           </Campo>
         </Trava>
         <Trava id="aquecimento" ligado={t.aquecimento.ligado} icone="aquecedor" titulo={tr("Aquecedor")} agora={<Link href="/aquecedor" className="link">{tr("Ver a jornada")}</Link>} />
-        <Trava id="limiteDia" ligado={t.limiteDia.ligado} icone="relogio" titulo={tr("Limite por dia")} agora={tr("{0} de {1} hoje", hoje, t.limiteDia.valor)}>
-          <Campo rotulo={tr("Mensagens por dia")}>
+        <Trava id="limiteDia" ligado={t.limiteDia.ligado} icone="relogio" titulo={tr("Limite por dia")} agora={ativasWa > 1 ? tr("{0}/dia por número · {1} números ativos", t.limiteDia.valor, ativasWa) : tr("{0} de {1} hoje", hoje, t.limiteDia.valor)}>
+          <Campo rotulo={ativasWa > 1 ? tr("Mensagens por dia (por número)") : tr("Mensagens por dia")}>
             <input name="valor" type="number" min={1} max={1000} defaultValue={t.limiteDia.valor} className="campo num" />
           </Campo>
         </Trava>
-        <Trava id="espacamento" ligado={t.espacamento.ligado} icone="repetir" titulo={tr("Intervalo entre contatos")} agora={`${Math.round(t.espacamento.minSeg / 60)} a ${Math.round(t.espacamento.maxSeg / 60)} min`}>
+        <Trava id="espacamento" ligado={t.espacamento.ligado} icone="repetir" titulo={tr("Intervalo entre contatos")} agora={`${Math.round(t.espacamento.minSeg / 60)} a ${Math.round(t.espacamento.maxSeg / 60)} min${ativasWa > 1 ? ` ${tr("por número")}` : ""}`}>
           <div className="grid grid-cols-2 gap-3">
             <Campo rotulo={tr("Mínimo (s)")}>
               <input name="minSeg" type="number" min={30} defaultValue={t.espacamento.minSeg} className="campo num" />

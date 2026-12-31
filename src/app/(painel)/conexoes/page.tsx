@@ -3,12 +3,14 @@ import Link from "next/link";
 
 import { Icone, type NomeIcone } from "@/components/icones";
 import { ClonarVoz } from "@/components/clonar-voz";
+import { ContasWhatsapp } from "@/components/contas-whatsapp";
 import { Integracao } from "@/components/integracao";
 import { Cabecalho } from "@/components/ui";
 import { GRUPOS, type GrupoId } from "@/lib/catalogo";
-import { resumoIntegracoes } from "@/lib/config";
+import { configConversa, resumoIntegracoes } from "@/lib/config";
 import { exigirUsuario } from "@/lib/sessao";
 import { enderecosWebhook } from "@/lib/webhooks";
+import { provedorSuportaMultiplas, situacoesContas } from "@/lib/whatsapp/contas";
 
 export const metadata = { get title() { return tr("Conexões"); } };
 
@@ -18,8 +20,10 @@ export default async function Conexoes({ searchParams }: { searchParams: Promise
   await exigirUsuario();
   const { g, p } = await searchParams;
   const grupoId = (GRUPOS.some((x) => x.id === g) ? g : "checkout") as GrupoId;
-  const [resumo, webhooks] = await Promise.all([resumoIntegracoes(), enderecosWebhook()]);
+  const [resumo, webhooks, cfgConv] = await Promise.all([resumoIntegracoes(), enderecosWebhook(), configConversa()]);
   const ligadas = GRUPOS.filter((x) => resumo[x.id]?.ativo).length;
+  const provWa = grupoId === "whatsapp" ? (p ?? resumo.whatsapp?.ativo ?? null) : null;
+  const contasWa = provWa && provedorSuportaMultiplas(provWa) ? await situacoesContas(provWa) : [];
   return (
     <>
       <Cabecalho titulo={tr("{0} de {1} conexões ligadas", ligadas, GRUPOS.length)} />
@@ -51,6 +55,14 @@ export default async function Conexoes({ searchParams }: { searchParams: Promise
         })}
       </nav>
       <Integracao grupoId={grupoId} resumo={resumo[grupoId]} escolhido={p} hrefDe={(id) => `/conexoes?g=${grupoId}&p=${id}`} webhooks={webhooks} />
+      {grupoId === "whatsapp" && provWa && provedorSuportaMultiplas(provWa) && (
+        <ContasWhatsapp
+          provedorId={provWa}
+          contas={contasWa}
+          limiteDia={cfgConv.limiteDia}
+          webhookEvolution={webhooks.evolution?.[0]}
+        />
+      )}
       {grupoId === "voz" && (p ?? resumo.voz?.ativo) === "elevenlabs" && (
         <div className="mt-6">
           <ClonarVoz temElevenlabs={!!resumo.voz?.provedores.elevenlabs?.chave?.preenchido} />

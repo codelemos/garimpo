@@ -21,20 +21,20 @@ const quando = (iso: string | null) => {
   return Number.isFinite(d.getTime()) && d.getTime() <= Date.now() ? d : new Date();
 };
 
-export async function importarHistorico(conversas: ConversaAntiga[]) {
+export async function importarHistorico(conversas: ConversaAntiga[], contaId?: string | null) {
   let novas = 0;
   for (const bruta of conversas) {
     const c = { ...bruta, nome: nomeReal(bruta.nome) };
     const vs = variantes(c.telefone);
-    const n = await db.negocio.findFirst({ where: { OR: [{ whatsappJid: c.jid }, ...(vs.length ? [{ whatsapp: { in: vs } }] : [])] }, orderBy: { criadoEm: "asc" }, select: { id: true, whatsappJid: true } });
+    const n = await db.negocio.findFirst({ where: { OR: [{ whatsappJid: c.jid }, ...(vs.length ? [{ whatsapp: { in: vs } }] : [])] }, orderBy: { criadoEm: "asc" }, select: { id: true, whatsappJid: true, whatsappContaId: true } });
     const ids = c.mensagens.map((m) => m.id);
     const [a, b] = await Promise.all([db.evento.findMany({ where: { externoId: { in: ids } }, select: { externoId: true } }), db.mensagemAvulsa.findMany({ where: { externoId: { in: ids } }, select: { externoId: true } })]);
     const tem = new Set([...a, ...b].map((x) => x.externoId));
     const faltam = [...new Map(c.mensagens.filter((m) => !tem.has(m.id)).map((m) => [m.id, m])).values()];
     novas += faltam.length;
     if (faltam.some((m) => !m.deMim && pedidoDe(m.texto) === "parar")) await naoChamar(c.telefone);
-    if (n) await noNegocio(n, c, faltam);
-    else await naAvulsa(c, faltam);
+    if (n) await noNegocio(n, c, faltam, contaId ?? null);
+    else await naAvulsa(c, faltam, contaId ?? null);
   }
   return novas;
 }
@@ -42,12 +42,13 @@ export async function importarHistorico(conversas: ConversaAntiga[]) {
 /** Conversa inteira de uma vez: o prazo padrão (5 s) não basta em computador lento. */
 const PRAZO = { timeout: 60_000, maxWait: 20_000 };
 
-async function noNegocio(n: { id: string; whatsappJid: string | null }, c: ConversaAntiga, faltam: ConversaAntiga["mensagens"]) {
+async function noNegocio(n: { id: string; whatsappJid: string | null; whatsappContaId: string | null }, c: ConversaAntiga, faltam: ConversaAntiga["mensagens"], contaId: string | null) {
   if (!faltam.length) return;
   await db.$transaction(async (tx) => {
     for (const m of faltam)
-      await registrarEvento({ negocioId: n.id, agente: m.deMim ? "VOCE" : "CONVERSA", tipo: m.deMim ? "MENSAGEM_ENVIADA" : "RESPOSTA_RECEBIDA", texto: m.texto, externoId: m.id, ...extras(m), automatica: !m.deMim && pareceAutomatica(m.texto), criadoEm: quando(m.em), lidaEm: new Date() }, tx);
-    if (!n.whatsappJid) await tx.negocio.update({ where: { id: n.id }, data: { whatsappJid: c.jid } });
+      await registrarEvento({ negocioId: n.id, agente: m.deMim ? "VOCE" : "CONVERSA", tipo: m.deMim ? "MENSAGEM_ENVIADA" : "RESPOSTA_RECEBIDA", texto: m.texto, externoId: m.id, whatsappContaId: contaId, ...extras(m), automatica: !m.deMim && pareceAutomatica(m.texto), criadoEm: quando(m.em), lidaEm: new Date() }, tx);
+    const upd = { ...(n.whatsappJid ? {} : { whatsappJid: c.jid }), ...(!n.whatsappContaId && contaId ? { whatsappContaId: contaId } : {}) };
+    if (Object.keys(upd).length) await tx.negocio.update({ where: { id: n.id }, data: upd });
     const minha = faltam.find((m) => m.deMim);
     if (minha) await tx.negocio.updateMany({ where: { id: n.id, contatadoEm: null }, data: { contatadoEm: quando(minha.em) } });
     if (faltam.some((m) => !m.deMim && pedidoDe(m.texto) === "parar")) await tx.negocio.update({ where: { id: n.id }, data: { conversaPausada: true } });
@@ -56,14 +57,14 @@ async function noNegocio(n: { id: string; whatsappJid: string | null }, c: Conve
   }, PRAZO);
 }
 
-async function naAvulsa(c: ConversaAntiga, faltam: ConversaAntiga["mensagens"]) {
+async function naAvulsa(c: ConversaAntiga, faltam: ConversaAntiga["mensagens"], contaId: string | null) {
   const ultima = quando(c.mensagens.at(-1)?.em ?? c.ultimaEm);
   await db.$transaction(async (tx) => {
     const ja = await avulsaDe(c.jid, c.telefone, tx);
     const conversa = ja
-      ? await tx.conversaAvulsa.update({ where: { id: ja.id }, data: { ...(ultima > ja.ultimaEm ? { ultimaEm: ultima } : {}), ...(ja.nome ? {} : { nome: c.nome }), ...(ja.telefone ? {} : { telefone: c.telefone }) } })
-      : await tx.conversaAvulsa.create({ data: { jid: c.jid, telefone: c.telefone, nome: c.nome, ultimaEm: ultima, naoLidas: c.naoLidas } });
-    if (faltam.length) await tx.mensagemAvulsa.createMany({ data: faltam.map((m) => ({ conversaId: conversa.id, externoId: m.id, deMim: m.deMim, texto: m.texto.slice(0, MAX_TEXTO), ...extras(m), automatica: !m.deMim && pareceAutomatica(m.texto), criadoEm: quando(m.em) })) });
+      ? await tx.conversaAvulsa.update({ where: { id: ja.id }, data: { ...(ultima > ja.ultimaEm ? { ultimaEm: ultima } : {}), ...(ja.nome ? {} : { nome: c.nome }), ...(ja.telefone ? {} : { telefone: c.telefone }), ...(!ja.whatsappContaId && contaId ? { whatsappContaId: contaId } : {}) } })
+      : await tx.conversaAvulsa.create({ data: { jid: c.jid, whatsappContaId: contaId, telefone: c.telefone, nome: c.nome, ultimaEm: ultima, naoLidas: c.naoLidas } });
+    if (faltam.length) await tx.mensagemAvulsa.createMany({ data: faltam.map((m) => ({ conversaId: conversa.id, externoId: m.id, deMim: m.deMim, texto: m.texto.slice(0, MAX_TEXTO), whatsappContaId: contaId, ...extras(m), automatica: !m.deMim && pareceAutomatica(m.texto), criadoEm: quando(m.em) })) });
   }, PRAZO);
 }
 

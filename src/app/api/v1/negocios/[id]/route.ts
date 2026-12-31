@@ -7,7 +7,7 @@ import { db } from "@/lib/db";
 import { extrasApi } from "@/lib/mensagens-api";
 import { urlMidia } from "@/lib/midia";
 import { pararConversa } from "@/lib/negocios";
-import { normalizarNumero } from "@/lib/telefone";
+import { normalizarNumero, variantes } from "@/lib/telefone";
 
 export const dynamic = "force-dynamic";
 
@@ -29,13 +29,18 @@ export const GET = rota<{ id: string }>(async (req, _, { id }) => {
 
 const opt = z.string().trim().max(400).nullish();
 export const PATCH = rota<{ id: string }>(async (req, quem, { id }) => {
-  const d = await corpo(req, z.object({ nome: z.string().trim().min(2).max(200).optional(), whatsapp: opt, cidade: opt, categoria: opt, endereco: opt, site: opt, instagram: opt, observacoes: z.string().max(4000).nullish(), conversaPausada: z.boolean().optional(), produtoId: z.string().max(60).nullish() }));
+  const d = await corpo(req, z.object({ nome: z.string().trim().min(2).max(200).optional(), whatsapp: opt, cidade: opt, categoria: opt, endereco: opt, site: opt, instagram: opt, nota: z.number().min(0).max(5).nullish(), avaliacoes: z.number().int().min(0).nullish(), foto: z.string().trim().max(3000).nullish(), linkMaps: z.string().trim().max(3000).nullish(), observacoes: z.string().max(4000).nullish(), conversaPausada: z.boolean().optional(), produtoId: z.string().max(60).nullish() }));
   const { conversaPausada, ...resto } = d;
   const dados: Record<string, unknown> = { ...resto };
   if (d.produtoId && !(await db.produto.count({ where: { id: d.produtoId } }))) throw new ErroApi(400, "produto_invalido", "Produto não existe.");
   if (d.whatsapp !== undefined) {
     const w = d.whatsapp ? normalizarNumero(d.whatsapp) : null;
     if (d.whatsapp && !w) throw new ErroApi(400, "whatsapp_invalido", "WhatsApp inválido.");
+    if (w) {
+      const vs = variantes(w);
+      const outro = vs.length ? await db.negocio.findFirst({ where: { id: { not: id }, whatsapp: { in: vs } }, select: { nome: true } }) : null;
+      if (outro) throw new ErroApi(409, "whatsapp_duplicado", `Já existe outro negócio com este WhatsApp (${outro.nome}).`);
+    }
     Object.assign(dados, { whatsapp: w, whatsappJid: null, semWhatsapp: false });
   }
   const n = await db.negocio.update({ where: { id }, data: dados }).catch(() => null);

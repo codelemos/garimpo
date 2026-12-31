@@ -137,7 +137,11 @@ export async function salvarContato(jid: string, _: Resultado, f: FormData): Pro
   if (!nome) return { ok: false, mensagem: tr("Escreva o nome.") };
   await db.conversaAvulsa.updateMany({ where: { jid }, data: { nome } });
   revalidatePath("/conversas");
-  const c = await whatsapp();
+  const contaId =
+    (await db.conversaAvulsa.findUnique({ where: { jid }, select: { whatsappContaId: true } }))?.whatsappContaId ??
+    (await db.negocio.findFirst({ where: { whatsappJid: jid }, select: { whatsappContaId: true } }))?.whatsappContaId ??
+    null;
+  const c = await whatsapp(contaId);
   if (!c?.salvarContato) return { ok: true, mensagem: tr("Salvo aqui no Garimpo.") };
   try {
     await c.salvarContato(jid, nome);

@@ -5,6 +5,7 @@ import type { Prisma } from "@/generated/prisma/client";
 import { db } from "@/lib/db";
 import { NOME_ETAPA, NOME_MOTIVO, ordemEtapa, type Etapa, type Motivo } from "@/lib/etapas";
 import { pediuParaParar, podeChamar } from "@/lib/nao-chamar";
+import { extrairInstagram, temSiteProprio } from "@/lib/site";
 import { normalizarNumero, paisDoNumero, variantes } from "@/lib/telefone";
 import { MAX_TEXTO } from "@/lib/whatsapp/contrato";
 
@@ -31,6 +32,7 @@ export async function registrarEvento(
     porIa?: boolean;
     tokens?: number | null;
     lidaEm?: Date | null;
+    whatsappContaId?: string | null;
   } & ExtrasMensagem & Autor,
   c: Cliente = db,
 ) {
@@ -50,6 +52,7 @@ export async function registrarEvento(
       porIa: e.porIa ?? false,
       tokens: e.tokens ?? null,
       lidaEm: e.lidaEm ?? null,
+      whatsappContaId: e.whatsappContaId ?? null,
       ...extrasDe(e),
       ...(e.criadoEm ? { criadoEm: e.criadoEm } : {}),
     },
@@ -117,29 +120,100 @@ export type NovoNegocio = {
 };
 
 /**
+ * Enriquece um negócio existente apenas com dados melhores ou que estavam faltando.
+ * Nunca sobrescreve um valor preenchido com null/vazio nem reduz o número de avaliações.
+ */
+export async function enriquecerNegocio(id: string, dados: Partial<NovoNegocio>, c: Cliente = db): Promise<boolean> {
+  const atual = await c.negocio.findUnique({
+    where: { id },
+    select: {
+      avaliacoes: true,
+      nota: true,
+      site: true,
+      instagram: true,
+      foto: true,
+      endereco: true,
+      categoria: true,
+      telefone: true,
+      cidade: true,
+      linkMaps: true,
+      placeId: true,
+    },
+  });
+  if (!atual) return false;
+
+  const patch: Prisma.NegocioUpdateInput = {};
+  const avNovo = typeof dados.avaliacoes === "number" && Number.isFinite(dados.avaliacoes) ? dados.avaliacoes : null;
+  const maisAvaliacoes = avNovo !== null && (atual.avaliacoes === null || avNovo > atual.avaliacoes);
+  if (maisAvaliacoes) patch.avaliacoes = avNovo;
+
+  const notaNova = typeof dados.nota === "number" && Number.isFinite(dados.nota) ? dados.nota : null;
+  if (notaNova !== null && (atual.nota === null || maisAvaliacoes)) patch.nota = notaNova;
+
+  const siteNovo = dados.site?.trim() || null;
+  if (siteNovo && (!atual.site || (!temSiteProprio(atual.site) && temSiteProprio(siteNovo)))) {
+    patch.site = siteNovo;
+  }
+
+  const igNovo = dados.instagram?.trim() || extrairInstagram(dados.site);
+  if (!atual.instagram && igNovo) patch.instagram = igNovo;
+
+  const fotoNova = dados.foto?.trim() || null;
+  if (!atual.foto && fotoNova) patch.foto = fotoNova;
+
+  if (!atual.endereco && dados.endereco?.trim()) patch.endereco = dados.endereco.trim();
+  if (!atual.categoria && dados.categoria?.trim()) patch.categoria = dados.categoria.trim();
+  if (!atual.telefone && dados.telefone?.trim()) patch.telefone = dados.telefone.trim();
+  if (!atual.cidade && dados.cidade?.trim()) patch.cidade = dados.cidade.trim();
+
+  const linkNovo = dados.linkMaps?.trim() || null;
+  if (linkNovo && (!atual.linkMaps || (!atual.linkMaps.includes("/maps/place/") && linkNovo.includes("/maps/place/")))) {
+    patch.linkMaps = linkNovo;
+  }
+
+  const placeNovo = dados.placeId?.trim() || null;
+  if (placeNovo && (!atual.placeId || (atual.placeId.startsWith("osm:") && !placeNovo.startsWith("osm:")))) {
+    patch.placeId = placeNovo;
+  }
+
+  if (!Object.keys(patch).length) return false;
+  await c.negocio.update({ where: { id }, data: patch });
+  return true;
+}
+
+/**
  * Cria o negócio, ou devolve o que já existe com o mesmo placeId ou WhatsApp
- * (nunca prospecta o mesmo duas vezes).
+ * (nunca prospecta o mesmo duas vezes). Quando já existe, aproveita para
+ * preencher campos faltantes ou mais ricos vindos de outra fonte.
  */
 export async function criarNegocio(dados: NovoNegocio, autor: Autor): Promise<{ negocio: { id: string; nome: string }; novo: boolean }> {
   const daqui = ehPais(dados.pais) ? dados.pais : paisAtual();
   const whatsapp = normalizarNumero(dados.whatsapp ?? null, daqui) ?? (dados.whatsapp ? null : normalizarNumero(dados.telefone ?? null, daqui));
   const pais = ehPais(dados.pais) ? dados.pais : (paisDoNumero(whatsapp) ?? daqui);
+  const instagram = dados.instagram?.trim() || extrairInstagram(dados.site);
   const ou: Prisma.NegocioWhereInput[] = [];
   if (dados.placeId) ou.push({ placeId: dados.placeId });
   const vs = variantes(whatsapp);
   if (vs.length) ou.push({ whatsapp: { in: vs } });
   if (ou.length) {
     const existe = await db.negocio.findFirst({ where: { OR: ou }, select: { id: true, nome: true } });
-    if (existe) return { negocio: existe, novo: false };
+    if (existe) {
+      await enriquecerNegocio(existe.id, { ...dados, instagram });
+      return { negocio: existe, novo: false };
+    }
   }
   const { produtoEmFoco } = await import("@/lib/produtos");
   const produtoId = dados.produtoId ?? (await produtoEmFoco())?.id ?? null;
   const parou = await pediuParaParar(whatsapp);
+  const contaAvulsa = vs.length
+    ? (await db.conversaAvulsa.findFirst({ where: { telefone: { in: vs }, whatsappContaId: { not: null } }, orderBy: { ultimaEm: "desc" }, select: { whatsappContaId: true } }))?.whatsappContaId ?? null
+    : null;
   const n = await db.negocio.create({
     data: {
       produtoId,
       pais,
       conversaPausada: parou,
+      whatsappContaId: contaAvulsa,
       nome: dados.nome.trim().slice(0, 200),
       whatsapp,
       telefone: dados.telefone ?? null,
@@ -147,7 +221,7 @@ export async function criarNegocio(dados: NovoNegocio, autor: Autor): Promise<{ 
       categoria: dados.categoria ?? null,
       endereco: dados.endereco ?? null,
       site: dados.site ?? null,
-      instagram: dados.instagram ?? null,
+      instagram,
       nota: dados.nota ?? null,
       avaliacoes: dados.avaliacoes ?? null,
       linkMaps: dados.linkMaps ?? null,

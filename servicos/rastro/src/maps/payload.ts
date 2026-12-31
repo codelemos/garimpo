@@ -63,6 +63,25 @@ function findSeeds(root: Node, limit = 400): unknown[][] {
 
 export type SeedPlace = MapsLead & { hexId: string };
 
+function extractPhotoUrl(seed: unknown[]): string | undefined {
+  const direto = [str(at(seed, 37, 0, 6, 0)), str(at(seed, 72, 0, 1, 6, 0)), str(at(seed, 157))];
+  for (const c of direto) {
+    if (c && /^https?:\/\/(lh\d+\.googleusercontent\.com|streetviewpixels-pa\.googleapis\.com)/i.test(c)) return c;
+  }
+  const stack: { n: Node; d: number }[] = [];
+  if (Array.isArray(seed[37])) stack.push({ n: seed[37], d: 0 });
+  if (Array.isArray(seed[72])) stack.push({ n: seed[72], d: 0 });
+  while (stack.length) {
+    const { n, d } = stack.pop()!;
+    if (typeof n === "string" && /^https?:\/\/(lh\d+\.googleusercontent\.com|streetviewpixels-pa\.googleapis\.com)/i.test(n)) {
+      return n;
+    }
+    if (!Array.isArray(n) || d > 5) continue;
+    for (let i = n.length - 1; i >= 0; i--) stack.push({ n: n[i], d: d + 1 });
+  }
+  return undefined;
+}
+
 function placeFromSeed(seed: unknown[], base: { segment: string; locality: string; country: string }): SeedPlace | null {
   const hexId = seed[10] as string;
   const companyName = str(seed[11]);
@@ -80,6 +99,7 @@ function placeFromSeed(seed: unknown[], base: { segment: string; locality: strin
   const phone = str(at(seed, 178, 0, 0));
   const site = str(at(seed, 7, 0));
   const website = site?.startsWith("http") ? site : undefined;
+  const photoUrl = extractPhotoUrl(seed);
   const chij = [str(seed[78]), str(at(seed, 227, 0, 4))].find((x) => x?.startsWith("ChIJ"));
   const nome = encodeURIComponent(companyName);
   const mapsUrl = chij
@@ -94,6 +114,7 @@ function placeFromSeed(seed: unknown[], base: { segment: string; locality: strin
     country: base.country,
     phone,
     website,
+    photoUrl,
     address,
     rating,
     reviewsCount: typeof reviews === "number" ? Math.round(reviews) : undefined,

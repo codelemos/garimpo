@@ -22,6 +22,7 @@ export async function fichaDoContato(alvo: Alvo) {
   const a = "conversaId" in alvo ? await db.conversaAvulsa.findUnique({ where: { id: alvo.conversaId } }) : null;
   if (!n && !a) throw new Error(tr("Conversa não encontrada."));
   const jid = n?.whatsappJid ?? a?.jid ?? null;
+  const contaId = n?.whatsappContaId ?? a?.whatsappContaId ?? null;
   const telefone = n?.whatsapp ?? a?.telefone ?? null;
   const campos = { id: true, texto: true, criadoEm: true, midia: true, midiaArquivo: true, automatica: true, favorita: true } as const;
   const [perfis, ligacoes, marca, produto, c, andou, bruto] = await Promise.all([
@@ -29,7 +30,7 @@ export async function fichaDoContato(alvo: Alvo) {
     ligacoesDe(jid, telefone),
     jid ? db.marcaConversa.findUnique({ where: { jid } }) : null,
     n?.produtoId ? db.produto.findUnique({ where: { id: n.produtoId }, select: { nome: true } }) : null,
-    whatsapp(),
+    whatsapp(contaId),
     n ? db.evento.findMany({ where: { negocioId: n.id, tipo: { notIn: [...FALAS, "RASCUNHO_IA"] } }, orderBy: { criadoEm: "asc" }, select: { id: true, tipo: true, texto: true, criadoEm: true, agente: true, agenteNome: true } }) : [],
     n
       ? db.evento.findMany({ where: { negocioId: n.id, tipo: { in: FALAS }, texto: { not: APAGADA_AQUI } }, orderBy: { criadoEm: "asc" }, select: { ...campos, tipo: true } }).then((es) => es.map((e) => ({ ...e, deMim: e.tipo === "MENSAGEM_ENVIADA" })))
@@ -85,7 +86,11 @@ export async function fichaDoContato(alvo: Alvo) {
 /** Fixar, arquivar e marcar como não lida valem só no Garimpo; bloquear vai para o WhatsApp. */
 export async function marcarConversa(jid: string, m: { fixada?: boolean; arquivada?: boolean; naoLida?: boolean; bloqueada?: boolean }) {
   if (m.bloqueada !== undefined) {
-    const c = await whatsapp();
+    const contaId =
+      (await db.negocio.findFirst({ where: { whatsappJid: jid }, select: { whatsappContaId: true } }))?.whatsappContaId ??
+      (await db.conversaAvulsa.findUnique({ where: { jid }, select: { whatsappContaId: true } }))?.whatsappContaId ??
+      null;
+    const c = await whatsapp(contaId);
     if (!c?.bloquear) throw new Error(tr("O provedor ligado não bloqueia contato. Bloqueie pelo celular."));
     await c.bloquear(jid, m.bloqueada);
   }

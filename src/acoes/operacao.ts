@@ -17,7 +17,7 @@ import { apagarBuscaDaMemoria, guardarBusca, ligarAchado } from "@/lib/achados";
 import { buscarPorNome, buscarPorTipo, NOME_FONTE, type Lugar, type ResultadoRastro } from "@/lib/rastro";
 import { temSiteProprio } from "@/lib/site";
 import { exigirUsuario } from "@/lib/sessao";
-import { normalizarNumero, paisDoNumero } from "@/lib/telefone";
+import { normalizarNumero, paisDoNumero, variantes } from "@/lib/telefone";
 import { whatsapp } from "@/lib/whatsapp";
 import { apagarNegocio as apagar } from "@/lib/apagar";
 import { publicarPrevia, tirarPreviaDoAr } from "@/lib/cloudflare-pages";
@@ -122,6 +122,8 @@ export async function adicionarLugar(lugar: Lugar, cidade: string): Promise<Resu
       categoria: lugar.categoria,
       endereco: lugar.endereco,
       site: lugar.site,
+      instagram: lugar.instagram ?? null,
+      foto: lugar.foto ?? null,
       nota: lugar.nota,
       avaliacoes: lugar.totalAvaliacoes,
       linkMaps: lugar.linkMaps,
@@ -170,6 +172,8 @@ export async function marcarStatusNoMapa(
         categoria: lugar.categoria,
         endereco: lugar.endereco,
         site: lugar.site,
+        instagram: lugar.instagram ?? null,
+        foto: lugar.foto ?? null,
         nota: lugar.nota,
         avaliacoes: lugar.totalAvaliacoes,
         linkMaps: lugar.linkMaps,
@@ -242,6 +246,11 @@ export async function editarNegocio(id: string, _: Resultado, f: FormData): Prom
   const whatsappNovo = r.data.whatsapp ? normalizarNumero(r.data.whatsapp) : null;
   if (r.data.whatsapp && !whatsappNovo) return { ok: false, mensagem: tr("WhatsApp inválido. Use DDD + número (ou +código do país).") };
   const antes = await db.negocio.findUnique({ where: { id }, select: { whatsapp: true } });
+  if (whatsappNovo && antes?.whatsapp !== whatsappNovo) {
+    const vs = variantes(whatsappNovo);
+    const outro = vs.length ? await db.negocio.findFirst({ where: { id: { not: id }, whatsapp: { in: vs } }, select: { nome: true } }) : null;
+    if (outro) return { ok: false, mensagem: tr("Já existe outro negócio com este WhatsApp ({0}).", outro.nome) };
+  }
   await db.negocio.update({
     where: { id },
     data: {

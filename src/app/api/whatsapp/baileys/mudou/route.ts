@@ -8,9 +8,10 @@ export const dynamic = "force-dynamic";
 /** O serviço servicos/whatsapp avisa: tique, reação, edição, apagada, ligação e quem está digitando. */
 export async function POST(req: Request) {
   if (!(await servicoAutorizado(req))) return Response.json({ ok: false }, { status: 401 });
-  const d = (await req.json().catch(() => null)) as (Mudanca & { ligacao?: undefined; presenca?: undefined }) | { ligacao?: undefined; presenca: Presenca } | { presenca?: undefined; ligacao: Omit<LigacaoRecebida, "em"> & { em: string } } | null;
+  const d = (await req.json().catch(() => null)) as ((Mudanca & { ligacao?: undefined; presenca?: undefined }) | { ligacao?: undefined; presenca: Presenca } | { presenca?: undefined; ligacao: Omit<LigacaoRecebida, "em"> & { em: string } }) & { contaId?: string } | null;
+  const contaId = d?.contaId || req.headers.get("x-whatsapp-conta") || "padrao";
   if (d?.presenca?.destinos?.length) chegouPresenca(d.presenca);
-  else if (d?.ligacao?.id) await registrarLigacao({ ...d.ligacao, em: new Date(d.ligacao.em) });
+  else if (d?.ligacao?.id) await registrarLigacao({ ...d.ligacao, contaId, em: new Date(d.ligacao.em) });
   else if (d && "id" in d && d.id) await mensagemMudou(d);
   else return Response.json({ ok: false }, { status: 400 });
   return Response.json({ ok: true });

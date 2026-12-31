@@ -45,10 +45,17 @@ export function presencasAgora() {
   };
 }
 
+async function contaDoAlvo(alvo: Alvo): Promise<string | null> {
+  if ("negocioId" in alvo) {
+    return (await db.negocio.findUnique({ where: { id: alvo.negocioId }, select: { whatsappContaId: true } }))?.whatsappContaId ?? null;
+  }
+  return (await db.conversaAvulsa.findUnique({ where: { id: alvo.conversaId }, select: { whatsappContaId: true } }))?.whatsappContaId ?? null;
+}
+
 /** A conversa está aberta na tela: pede ao provedor para avisar o que a pessoa faz. */
-export async function acompanhar(destino: string): Promise<Presenca | null> {
+export async function acompanhar(destino: string, contaId?: string | null): Promise<Presenca | null> {
   const m = mem();
-  const c = await whatsapp();
+  const c = await whatsapp(contaId);
   if (!c?.sabe.includes("presenca")) return null;
   if (Date.now() - (m.renovou.get(destino) ?? 0) > ACOMPANHA_POR) m.deles.delete(destino);
   m.renovou.set(destino, Date.now());
@@ -71,7 +78,8 @@ async function ultimaDela(alvo: Alvo) {
 
 /** Você digitando ou gravando no painel. A tela repete enquanto você escreve. */
 export async function euDigito(alvo: Alvo, destino: string, oque: Digitando | "parou") {
-  const [c, cfg] = await Promise.all([whatsapp(), configConversa()]);
+  const [contaId, cfg] = await Promise.all([contaDoAlvo(alvo), configConversa()]);
+  const c = await whatsapp(contaId);
   if (!c?.digitar || !cfg.presenca || (c.digitarMarcaLida && !cfg.confirmarLeitura)) return;
   await c.digitar(destino, oque, c.digitarMarcaLida ? await ultimaDela(alvo) : null).catch(() => null);
 }
@@ -84,7 +92,8 @@ export async function comecarADigitar(alvo: Alvo, destino: string, oque: Digitan
   nossas.set(destino, vez);
   const valendo = () => nossas.get(destino) === vez && Date.now() < vez.ate;
   try {
-    const [c, cfg] = await Promise.all([whatsapp(), configConversa()]);
+    const [contaId, cfg] = await Promise.all([contaDoAlvo(alvo), configConversa()]);
+    const c = await whatsapp(contaId);
     if (!c?.digitar || !cfg.presenca) return void nossas.delete(destino);
     const ultima = c.digitarMarcaLida ? await ultimaDela(alvo) : null;
     const passo = async (): Promise<void> => {
@@ -107,8 +116,8 @@ export function soltar(destino: string) {
 }
 
 /** Desistiu ou falhou: tira o "digitando" da tela da pessoa. */
-export async function pararDeDigitar(destino: string) {
-  if (soltar(destino)) await (await whatsapp())?.digitar?.(destino, "parou", null).catch(() => null);
+export async function pararDeDigitar(destino: string, contaId?: string | null) {
+  if (soltar(destino)) await (await whatsapp(contaId))?.digitar?.(destino, "parou", null).catch(() => null);
 }
 
 /** A IA começou a escrever. `destino` só quando a resposta vai mesmo sair: rascunho aparece no painel, não para a pessoa. */

@@ -36,7 +36,8 @@ import { buscarPerfis, midiasACaminho, perfisDe } from "@/lib/midias-antigas";
 import { exigirUsuario } from "@/lib/sessao";
 import { numeroLegivel } from "@/lib/telefone";
 import { transcricaoLigada, vozLigada } from "@/lib/voz";
-import { lerCartao, situacaoWhatsapp, whatsapp } from "@/lib/whatsapp";
+import { lerCartao, rotuloConta, situacaoWhatsapp, whatsapp } from "@/lib/whatsapp";
+import { listarContas } from "@/lib/whatsapp/contas";
 
 export const metadata = { get title() { return tr("Conversas"); } };
 
@@ -72,7 +73,7 @@ async function marcarAntigasComoLidas() {
 type Gravada = { id: string; texto: string; criadoEm: Date; midia: string | null; midiaArquivo: string | null; transcricao: string | null; automatica: boolean; externoId: string | null; citaId: string | null; citaTexto: string | null; citaDeMim: boolean; encaminhada: boolean; vistaUnica: boolean; entrega: string | null; vistaEm: Date | null; reacoes: string | null; editadaEm: Date | null; apagadaEm: Date | null; cartao: string | null; favorita: boolean; fixada: boolean };
 const paraTela = (m: Gravada, nossa: boolean): MsgTela => ({ id: m.id, nossa, texto: m.texto, em: m.criadoEm, midia: m.midia, midiaUrl: urlMidia(m.midiaArquivo), transcricao: m.transcricao, automatica: m.automatica, externo: m.externoId, cita: m.citaId ? { externo: m.citaId, texto: m.citaTexto ?? "", nossa: m.citaDeMim } : null, encaminhada: m.encaminhada, vistaUnica: m.vistaUnica, entrega: m.entrega, vista: m.vistaEm, reacoes: lerReacoes(m.reacoes), editada: !!m.editadaEm, apagada: !!m.apagadaEm, cartao: lerCartao(m.cartao), favorita: m.favorita, fixada: m.fixada });
 
-type ItemLista = { entrega?: string | null; chave: string; href: string; jid: string | null; semNome?: boolean; nome: string; em: Date; previa: string; nossa: boolean; audio: boolean; automatica: boolean; naoLidas: number; pausada?: boolean; rascunho?: boolean; ia?: boolean; avulsa?: boolean; etapa?: string };
+type ItemLista = { entrega?: string | null; chave: string; href: string; jid: string | null; semNome?: boolean; nome: string; em: Date; previa: string; nossa: boolean; audio: boolean; automatica: boolean; naoLidas: number; pausada?: boolean; rascunho?: boolean; ia?: boolean; avulsa?: boolean; etapa?: string; contaRotulo?: string | null };
 
 function SalvarContato({ jid, nome }: { jid: string; nome: string }) {
   return (
@@ -116,7 +117,7 @@ export default async function Conversas({ searchParams }: { searchParams: Promis
     marcas.get(jidAberto)!.naoLida = false;
   }
 
-  const [s, cfg, ultimas, naoLidas, rascunhos, agente, ia, voz, transcricao, avulsas, totalAvulsas, wa, pedidos] = await Promise.all([
+  const [s, cfg, ultimas, naoLidas, rascunhos, agente, ia, voz, transcricao, avulsas, totalAvulsas, wa, pedidos, contasWa] = await Promise.all([
     situacaoWhatsapp(),
     configConversa(),
     db.evento.findMany({
@@ -128,7 +129,7 @@ export default async function Conversas({ searchParams }: { searchParams: Promis
       orderBy: { criadoEm: "desc" },
       distinct: ["negocioId"],
       take: 120,
-      include: { negocio: { select: { id: true, nome: true, etapa: true, whatsapp: true, whatsappJid: true, conversaPausada: true } } },
+      include: { negocio: { select: { id: true, nome: true, etapa: true, whatsapp: true, whatsappJid: true, whatsappContaId: true, conversaPausada: true } } },
     }),
     db.evento.groupBy({ by: ["negocioId"], where: { tipo: "RESPOSTA_RECEBIDA", lidaEm: null, automatica: false }, _count: { _all: true } }),
     db.evento.findMany({ where: { tipo: "RASCUNHO_IA" }, select: { negocioId: true } }),
@@ -140,12 +141,15 @@ export default async function Conversas({ searchParams }: { searchParams: Promis
     db.conversaAvulsa.count({ where: ondeAvulsa }),
     whatsapp(),
     pedidosDeEncaminhar(),
+    listarContas(),
   ]);
+  const contasPorId = new Map(contasWa.map((c) => [c.id, rotuloConta(c)]));
+  const mostrarSeloConta = contasWa.length > 1;
   // Fixada antiga aparece no topo mesmo fora do pedaço carregado.
   const fixas = [...marcas.values()].filter((m) => m.fixadaEm).map((m) => m.jid);
   if (fixas.length && !procura && f === "todas") {
     const [ns, as] = await Promise.all([
-      db.evento.findMany({ where: { tipo: { in: TIPOS }, texto: { not: APAGADA_AQUI }, negocioId: { notIn: ultimas.map((u) => u.negocioId) }, negocio: { whatsappJid: { in: fixas } } }, orderBy: { criadoEm: "desc" }, distinct: ["negocioId"], include: { negocio: { select: { id: true, nome: true, etapa: true, whatsapp: true, whatsappJid: true, conversaPausada: true } } } }),
+      db.evento.findMany({ where: { tipo: { in: TIPOS }, texto: { not: APAGADA_AQUI }, negocioId: { notIn: ultimas.map((u) => u.negocioId) }, negocio: { whatsappJid: { in: fixas } } }, orderBy: { criadoEm: "desc" }, distinct: ["negocioId"], include: { negocio: { select: { id: true, nome: true, etapa: true, whatsapp: true, whatsappJid: true, whatsappContaId: true, conversaPausada: true } } } }),
       db.conversaAvulsa.findMany({ where: { jid: { in: todas ? fixas : [] }, id: { notIn: avulsas.map((a) => a.id) } }, include: { mensagens: { where: { texto: { not: APAGADA_AQUI } }, orderBy: { criadoEm: "desc" }, take: 1 } } }),
     ]);
     ultimas.push(...ns);
@@ -181,6 +185,7 @@ export default async function Conversas({ searchParams }: { searchParams: Promis
     rascunho: comRascunho.has(e.negocio.id),
     ia: comIa.has(e.negocio.id),
     etapa: e.negocio.etapa,
+    contaRotulo: mostrarSeloConta && e.negocio.whatsappContaId ? (contasPorId.get(e.negocio.whatsappContaId) ?? null) : null,
   }));
   if (todas) {
     lista = [
@@ -201,6 +206,7 @@ export default async function Conversas({ searchParams }: { searchParams: Promis
           automatica: !!m?.automatica,
           naoLidas: c.naoLidas,
           avulsa: true,
+          contaRotulo: mostrarSeloConta && c.whatsappContaId ? (contasPorId.get(c.whatsappContaId) ?? null) : null,
         };
       }),
     ].sort((x, y) => +y.em - +x.em);
@@ -233,13 +239,15 @@ export default async function Conversas({ searchParams }: { searchParams: Promis
   ];
   const aberta = !!(conversa || avulsa);
   const perfis = await perfisDe([conversa?.whatsappJid, avulsa?.jid, ...lista.map((x) => x.jid)]);
+  const contaAbertaId = conversa?.whatsappContaId ?? avulsa?.whatsappContaId ?? null;
+  const contaAbertaRotulo = contaAbertaId ? (contasPorId.get(contaAbertaId) ?? null) : null;
   const antigas = conversa
-    ? midiasACaminho(conversa.whatsappJid, conversa.eventos.filter((e) => TIPOS.includes(e.tipo)).map((e) => ({ ...e, deMim: e.tipo === "MENSAGEM_ENVIADA" })))
-    : midiasACaminho(avulsa?.jid ?? null, avulsa?.mensagens ?? []);
+    ? midiasACaminho(conversa.whatsappJid, conversa.eventos.filter((e) => TIPOS.includes(e.tipo)).map((e) => ({ ...e, deMim: e.tipo === "MENSAGEM_ENVIADA" })), contaAbertaId)
+    : midiasACaminho(avulsa?.jid ?? null, avulsa?.mensagens ?? [], contaAbertaId);
   const ligacoes = await ligacoesDe(conversa?.whatsappJid ?? avulsa?.jid ?? null, conversa?.whatsapp ?? avulsa?.telefone ?? null);
   if (conectado)
     after(async () => {
-      await confirmarLeitura(conversa?.whatsappJid ?? avulsa?.jid ?? null, novasAqui.map((x) => x.externoId).reverse());
+      await confirmarLeitura(conversa?.whatsappJid ?? avulsa?.jid ?? null, novasAqui.map((x) => x.externoId).reverse(), contaAbertaId);
       await antigas.pedir?.();
       await buscarPerfis(perfis.faltam);
     });
@@ -427,6 +435,7 @@ export default async function Conversas({ searchParams }: { searchParams: Promis
                           {x.automatica && <Bot className="h-3.5 w-3.5 shrink-0 text-[var(--wa-auto)]" aria-label={tr("resposta automática")} />}
                           <span className={`min-w-0 flex-1 truncate text-[14.5px] ${novo ? "text-tinta" : "text-tinta-2"}`}>{rotuloMidia(x.previa)?.nome ?? x.previa}</span>
                         </PreviaViva>
+                        {x.contaRotulo && <span className="shrink-0 rounded bg-rebaixo px-1.5 py-0.5 text-[11px] font-medium text-tinta-2 num">{x.contaRotulo}</span>}
                         {x.rascunho && <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--wa-ia)]" aria-label={tr("rascunho da IA")} />}
                         {marca?.fixadaEm && <Pin className="h-3.5 w-3.5 shrink-0 text-tinta-2" aria-label={tr("fixada")} />}
                         {x.pausada && <Pause className="h-3.5 w-3.5 shrink-0 text-alerta" aria-label={tr("parada")} />}
@@ -474,6 +483,7 @@ export default async function Conversas({ searchParams }: { searchParams: Promis
                     <LinhaPresenca key={conversa.id} alvo={{ negocioId: conversa.id }} jid={conversa.whatsappJid} vivo={vivo}><span className="num">{numeroLegivel(conversa.whatsapp)}</span></LinhaPresenca>
                     {perfis.de(conversa.whatsappJid).comercial && <span className="hidden sm:inline">{tr("conta comercial")}</span>}
                     <SeloEtapa etapa={conversa.etapa} nome={NOME_ETAPA[conversa.etapa as Etapa] ?? conversa.etapa} />
+                    {contaAbertaRotulo && <span className="rounded bg-rebaixo px-1.5 py-0.5 text-[12px] font-medium text-tinta-2 num">{contaAbertaRotulo}</span>}
                     {conversa.conversaPausada && <span className="text-alerta">{tr("parada")}</span>}
                     {conversa.respostaAutomatica && <span className="hidden text-[var(--wa-auto)] sm:inline">{tr("tem robô de atendimento")}</span>}
                   </span>

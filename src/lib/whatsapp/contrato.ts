@@ -90,6 +90,8 @@ type Bytes = { base64?: string; buscar?: () => Promise<Buffer>; mime?: string | 
 /** Mensagem que chegou, já no formato comum. */
 export type Recebida = {
   id: string;
+  /** Conta/número de WhatsApp que recebeu (provedores multi-conta). */
+  contaId?: string | null;
   /** JID ou número do outro lado. */
   destino: string;
   telefone: string | null;
@@ -122,6 +124,8 @@ export type Entrega = "FALHOU" | "ENVIADA" | "ENTREGUE" | "LIDA";
 
 export type LigacaoRecebida = {
   id: string;
+  /** Conta/número de WhatsApp que recebeu a ligação (provedores multi-conta). */
+  contaId?: string | null;
   /** Como o provedor chama quem ligou (volta no recusar). */
   de: string;
   destino: string;

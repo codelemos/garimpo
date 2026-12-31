@@ -28,6 +28,8 @@ export type Provedor = {
   campos: Campo[];
   /** Precisa rodar um serviço junto (pasta servicos/). */
   servico?: string;
+  /** Permite cadastrar vários números/instâncias com rotação e travas por número. */
+  multiplasContas?: boolean;
 };
 
 export type Grupo = {
@@ -97,6 +99,7 @@ export const GRUPOS: Grupo[] = [
         id: "baileys",
         get nome() { return tr("Baileys (QR code)"); },
         servico: "servicos/whatsapp",
+        multiplasContas: true,
         campos: [
           { id: "url", get rotulo() { return tr("Endereço do serviço"); }, tipo: "url", exemplo: "http://127.0.0.1:4320" },
           { id: "token", get rotulo() { return tr("Token do serviço"); }, secreto: true, get dica() { return tr("O mesmo WHATSAPP_TOKEN do servicos/whatsapp/.env (o setup gera os dois iguais)."); } },
@@ -105,6 +108,7 @@ export const GRUPOS: Grupo[] = [
       {
         id: "evolution",
         get nome() { return tr("Evolution API"); },
+        multiplasContas: true,
         webhook: "Ligue os eventos MESSAGES_UPSERT, MESSAGES_UPDATE, MESSAGES_EDITED, MESSAGES_DELETE, PRESENCE_UPDATE e CALL.",
         ondePegar: { get texto() { return tr("Documentação da Evolution API"); }, link: "https://doc.evolution-api.com" },
         campos: [

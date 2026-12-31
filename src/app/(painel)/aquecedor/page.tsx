@@ -1,6 +1,8 @@
 import { tr } from "@/lib/i18n";
 import { ArrowUpRight, CalendarDays, Check, Flame, Gauge, MessageCircleReply, Send } from "lucide-react";
 
+import Link from "next/link";
+
 import { ajustarTrava, entrarNoGrupo, ligarTrava, marcarPasso } from "@/acoes/travas";
 import { Acampamento, Terreno, Trilha } from "@/components/cena-aquecedor";
 import { Enviar, Form } from "@/components/cliente";
@@ -8,10 +10,11 @@ import { Gaveta } from "@/components/gaveta";
 import { Interruptor } from "@/components/interruptor";
 import { JornadaAquecedor } from "@/components/jornada-aquecedor";
 import { Avatar, Campo } from "@/components/ui";
-import { dataDoDia, DIAS_CONVERSA, GRUPOS_AQUECIMENTO, hojeLocal, JORNADA, limiteDoDia, passoDoGrupo, situacaoAquecimento } from "@/lib/aquecimento";
+import { dataDoDia, DIAS_CONVERSA, GRUPOS_AQUECIMENTO, hojeLocal, JORNADA, lerAquecimentoConta, limiteDoDia, passoDoGrupo, situacaoAquecimento } from "@/lib/aquecimento";
 import { exigirUsuario } from "@/lib/sessao";
 import { lerTravas } from "@/lib/travas";
-import { whatsapp } from "@/lib/whatsapp";
+import { rotuloConta, whatsapp } from "@/lib/whatsapp";
+import { listarContas } from "@/lib/whatsapp/contas";
 
 export const metadata = { get title() { return tr("Aquecedor de número"); } };
 
@@ -24,11 +27,15 @@ const FASE = {
 
 const ARCO = "M12 92A78 78 0 0 1 168 92";
 
-export default async function Aquecedor() {
+export default async function Aquecedor({ searchParams }: { searchParams: Promise<{ c?: string }> }) {
   await exigirUsuario();
-  const cfg = (await lerTravas()).aquecimento;
+  const { c: contaParam } = await searchParams;
+  const contas = await listarContas();
+  const contaSel = contas.length > 1 ? (contas.find((x) => x.id === contaParam) ?? contas[0]) : contas.length === 1 ? contas[0] : null;
+  const contaId = contaSel?.id ?? null;
+  const cfg = contaId ? await lerAquecimentoConta(contaId) : (await lerTravas()).aquecimento;
   const inicio = cfg.inicio || hojeLocal();
-  const [s, cliente] = await Promise.all([situacaoAquecimento({ ...cfg, inicio }), whatsapp()]);
+  const [s, cliente] = await Promise.all([situacaoAquecimento({ ...cfg, inicio }, new Date(), contaId), whatsapp(contaId)]);
   const umClique = !!cliente?.entrarGrupo && (await cliente.situacao()).estado === "conectado";
 
   const ligado = cfg.ligado;
@@ -46,6 +53,19 @@ export default async function Aquecedor() {
 
   return (
     <>
+      {contas.length > 1 && (
+        <nav className="mb-4 flex flex-wrap gap-2" aria-label={tr("Números")}>
+          {contas.map((x) => (
+            <Link
+              key={x.id}
+              href={`/aquecedor?c=${x.id}`}
+              className={`rounded-full border px-3 py-1 text-[13px] font-medium ${x.id === contaId ? "border-tinta bg-tinta text-fundo" : "border-linha text-tinta-2 hover:border-tinta"}`}
+            >
+              {rotuloConta(x)}
+            </Link>
+          ))}
+        </nav>
+      )}
       <section className="aq-cena">
         <div className="aq-palco">
           <Terreno />
@@ -59,9 +79,10 @@ export default async function Aquecedor() {
               </span>
             </a>
             <div className="aq-pilula is-acoes">
-              {ligado && <Interruptor ligado acao={ligarTrava.bind(null, "aquecimento", false)} rotulo={tr("Desligar o aquecedor")} />}
+              {ligado && <Interruptor ligado acao={ligarTrava.bind(null, "aquecimento", false, contaId)} rotulo={tr("Desligar o aquecedor")} />}
               <Gaveta rotulo={ligado ? tr("Desde {0}", dataDoDia(inicio, 1)) : tr("Data do chip")} icone="relogio" botao="" titulo={tr("Quando o número foi ativado?")}>
                 <Form acao={ajustarTrava.bind(null, "aquecimento")} className="flex flex-col gap-4">
+                  {contaId && <input type="hidden" name="contaId" value={contaId} />}
                   <Campo rotulo={tr("Ativado em")}>
                     <input name="inicio" type="date" max={hojeLocal()} defaultValue={inicio} className="campo num" />
                   </Campo>
@@ -74,7 +95,7 @@ export default async function Aquecedor() {
             <h2>{ligado ? fase.titulo : tr("Chip novo se esquenta")}</h2>
           </div>
           {!ligado && (
-            <form action={ligarTrava.bind(null, "aquecimento", true)} className="aq-acender">
+            <form action={ligarTrava.bind(null, "aquecimento", true, contaId)} className="aq-acender">
               <button className="aq-bt is-fogo">
                 <Flame size={19} aria-hidden />{" "}{tr("Acender o fogo")}
               </button>
@@ -176,9 +197,10 @@ export default async function Aquecedor() {
 
       <h2 className="aq-h">{tr("A jornada do chip")}</h2>
       <JornadaAquecedor
-        key={`${ligado}-${atual}`}
+        key={`${contaId ?? "g"}-${ligado}-${atual}`}
         inicial={atual}
         feitos={cfg.feitos}
+        contaId={contaId}
         marcar={marcarPasso}
         etapas={JORNADA.map((e, i) => {
           const sempre = e.id === "lista";
@@ -209,7 +231,7 @@ export default async function Aquecedor() {
                   <Check size={16} strokeWidth={2.8} aria-hidden />{" "}{tr("Você está no grupo")}
                 </span>
               ) : umClique ? (
-                <Form acao={entrarNoGrupo.bind(null, g.link)}>
+                <Form acao={entrarNoGrupo.bind(null, g.link, contaId)}>
                   <Enviar className="aq-bt" pendente={tr("Entrando…")}>
                     {tr("Entrar no grupo")}
                   </Enviar>

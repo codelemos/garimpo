@@ -6,6 +6,7 @@ import { tipoDoNegocio } from "@/lib/icones-negocio";
 import { termoNoPais, tipoDoTermo } from "@/lib/nichos";
 import { normalizarNumero, paisDoNumero } from "@/lib/telefone";
 import { integracao } from "@/lib/config";
+import { extrairInstagram, temSiteProprio } from "@/lib/site";
 
 /** Lugar normalizado retornado por qualquer provedor do Rastro. */
 export type Lugar = {
@@ -15,6 +16,8 @@ export type Lugar = {
   nota: number | null;
   totalAvaliacoes: number | null;
   site: string | null;
+  instagram?: string | null;
+  foto?: string | null;
   telefone: string | null;
   linkMaps: string | null;
   categoria: string | null;
@@ -85,7 +88,14 @@ async function chamarChromium(caminho: string, corpo: unknown, valores: Record<s
     const motivo = dados.motivo ?? `http_${r.status}`;
     throw new RastroErro(motivo, EXPLICA[motivo] ?? dados.detalhe ?? tr("O Rastro respondeu {0}.", r.status), r.status === 429 ? 429 : 502);
   }
-  return { lugares: comCoordenadas(dados.lugares ?? []), parcial: !!dados.parcial };
+  return {
+    lugares: comCoordenadas(dados.lugares ?? []).map((l) => ({
+      ...l,
+      instagram: l.instagram ?? extrairInstagram(l.site),
+      foto: l.foto ?? null,
+    })),
+    parcial: !!dados.parcial,
+  };
 }
 
 // ------------------------------------------------------------ Provedor 2: Google Places API (New)
@@ -143,6 +153,7 @@ async function buscarGooglePlaces(consulta: string, limite: number, apiKey: stri
       nota: typeof p.rating === "number" ? p.rating : null,
       totalAvaliacoes: typeof p.userRatingCount === "number" ? p.userRatingCount : null,
       site: p.websiteUri ?? null,
+      instagram: extrairInstagram(p.websiteUri),
       telefone: (pais === "BR" ? (p.nationalPhoneNumber ?? p.internationalPhoneNumber) : (p.internationalPhoneNumber ?? p.nationalPhoneNumber)) ?? null,
       linkMaps: p.googleMapsUri ?? null,
       categoria: p.primaryTypeDisplayName?.text ?? null,
@@ -163,6 +174,7 @@ type SerperPlace = {
   rating?: number;
   ratingCount?: number;
   website?: string;
+  thumbnailUrl?: string;
   phoneNumber?: string;
   category?: string;
   latitude?: number;
@@ -199,6 +211,8 @@ async function buscarSerper(consulta: string, limite: number, apiKey: string, pa
         nota: typeof p.rating === "number" ? p.rating : null,
         totalAvaliacoes: typeof p.ratingCount === "number" ? p.ratingCount : null,
         site: p.website ?? null,
+        instagram: extrairInstagram(p.website),
+        foto: p.thumbnailUrl ?? null,
         telefone: p.phoneNumber ?? null,
         linkMaps,
         categoria: p.category ?? null,
@@ -330,6 +344,9 @@ async function buscarOsm(termo: string, cidade: string, limite: number, pais: Pa
     const endereco = [rua, bairro, cid].filter(Boolean).join(" - ") || null;
     const telefone = t["contact:whatsapp"] || t["contact:phone"] || t.phone || null;
     const site = t["contact:website"] || t.website || t["contact:instagram"] || null;
+    const instagram = t["contact:instagram"]
+      ? (extrairInstagram(t["contact:instagram"]) ?? t["contact:instagram"].trim())
+      : extrairInstagram(site);
     const categoria = t.shop || t.amenity || t.office || t.healthcare || t.leisure || termo;
 
     lugares.push({
@@ -339,6 +356,8 @@ async function buscarOsm(termo: string, cidade: string, limite: number, pais: Pa
       nota: null,
       totalAvaliacoes: null,
       site,
+      instagram,
+      foto: null,
       telefone,
       linkMaps: lat !== null && lng !== null ? `https://www.google.com/maps/search/?api=1&query=${lat},${lng}` : null,
       categoria,
@@ -499,15 +518,45 @@ export function mesmoLugar(a: Lugar, b: Lugar) {
 /** Um id do Google (Places/Serper/Rastro) vale mais que o do OSM. */
 const idForte = (id: string | null) => !!id && !id.startsWith("osm:");
 
+/** Escolhe a maior contagem de avaliações não-nula (null ou 0 nunca vencem um valor maior). */
+export function melhorAvaliacoes(a: number | null | undefined, b: number | null | undefined): number | null {
+  const va = typeof a === "number" && Number.isFinite(a) ? a : null;
+  const vb = typeof b === "number" && Number.isFinite(b) ? b : null;
+  if (va === null) return vb;
+  if (vb === null) return va;
+  return Math.max(va, vb);
+}
+
+/** Prefere um site próprio sobre rede social/link na bio ou null. */
+export function melhorSite(a: string | null | undefined, b: string | null | undefined): string | null {
+  const sa = a?.trim() || null;
+  const sb = b?.trim() || null;
+  if (!sa) return sb;
+  if (!sb) return sa;
+  if (temSiteProprio(sa) && !temSiteProprio(sb)) return sa;
+  if (temSiteProprio(sb) && !temSiteProprio(sa)) return sb;
+  return sa;
+}
+
 export function fundirLugar(a: Lugar, b: Lugar): Lugar {
+  const avA = typeof a.totalAvaliacoes === "number" && Number.isFinite(a.totalAvaliacoes) ? a.totalAvaliacoes : null;
+  const avB = typeof b.totalAvaliacoes === "number" && Number.isFinite(b.totalAvaliacoes) ? b.totalAvaliacoes : null;
+  const nota =
+    a.nota == null
+      ? b.nota
+      : b.nota != null && avB != null && (avA == null || avB > avA)
+        ? b.nota
+        : a.nota;
   return {
     placeId: idForte(a.placeId) ? a.placeId : idForte(b.placeId) ? b.placeId : a.placeId ?? b.placeId,
     // O nome da fonte que chegou primeiro (Rastro/Google) vale; o OSM costuma ter variações.
     nome: idForte(a.placeId) || !idForte(b.placeId) ? a.nome : b.nome,
     endereco: a.endereco ?? b.endereco,
-    nota: a.nota ?? b.nota,
-    totalAvaliacoes: Math.max(a.totalAvaliacoes ?? 0, b.totalAvaliacoes ?? 0) || (a.totalAvaliacoes ?? b.totalAvaliacoes),
-    site: a.site ?? b.site,
+    nota,
+    totalAvaliacoes: melhorAvaliacoes(a.totalAvaliacoes, b.totalAvaliacoes),
+    site: melhorSite(a.site, b.site),
+    instagram: a.instagram ?? b.instagram ?? extrairInstagram(a.site) ?? extrairInstagram(b.site),
+    foto: a.foto ?? b.foto ?? null,
     telefone: a.telefone ?? b.telefone,
     linkMaps: a.linkMaps?.includes("/maps/place/") ? a.linkMaps : b.linkMaps?.includes("/maps/place/") ? b.linkMaps : a.linkMaps ?? b.linkMaps,
     categoria: a.categoria ?? b.categoria,

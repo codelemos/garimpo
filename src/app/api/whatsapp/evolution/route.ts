@@ -1,10 +1,11 @@
 import { tr } from "@/lib/i18n";
-import { integracao } from "@/lib/config";
+import { integracao, type Valores } from "@/lib/config";
 import { receberMensagem } from "@/lib/conversa";
 import { registrarLigacao } from "@/lib/ligacoes";
 import { mensagemMudou } from "@/lib/mensagens";
 import { completarMidia } from "@/lib/midias-antigas";
 import { chegouPresenca } from "@/lib/presenca";
+import { contaEvolutionPorInstancia, valoresEvolutionDaConta } from "@/lib/whatsapp/contas";
 import { arquivoDa, contextoDe, copiaEmHd, lerMensagem, type Entrega, type LigacaoRecebida, type Presenca } from "@/lib/whatsapp";
 import { marcaValida } from "@/lib/webhooks";
 
@@ -38,18 +39,18 @@ async function mudou(evento: string, d: Mudou) {
   }
 }
 
-async function ligou(c: Chamada) {
+async function ligou(c: Chamada, contaId: string | null) {
   const de = c.from ?? "";
   const estado = LIGACAO[c.status ?? ""];
   if (!c.id || !de || !estado || grupo(c.chatId ?? de)) return;
-  await registrarLigacao({ id: c.id, de, destino: (c.chatId ?? de).replace(/:\d+@/, "@"), telefone: fone(c.callerPn) ?? fone(de), video: !!c.isVideo, grupo: !!c.isGroup, estado, em: new Date(c.date ?? Date.now()) });
+  await registrarLigacao({ id: c.id, contaId, de, destino: (c.chatId ?? de).replace(/:\d+@/, "@"), telefone: fone(c.callerPn) ?? fone(de), video: !!c.isVideo, grupo: !!c.isGroup, estado, em: new Date(c.date ?? Date.now()) });
 }
 
 /** Base64 do arquivo: vem no webhook (se "Webhook base64" estiver ligado) ou é pedido à Evolution. */
-function buscarArquivo(m: Msg) {
+function buscarArquivo(m: Msg, contaValores: Valores | null) {
   return async () => {
     if (m.message?.base64) return Buffer.from(m.message.base64, "base64");
-    const v = await integracao("whatsapp", "evolution");
+    const v = contaValores ?? (await integracao("whatsapp", "evolution"));
     if (!v) throw new Error(tr("Evolution sem configuração"));
     const r = await fetch(`${String(v.url).replace(/\/+$/, "")}/chat/getBase64FromMediaMessage/${encodeURIComponent(String(v.instancia))}`, {
       method: "POST",
@@ -64,12 +65,16 @@ function buscarArquivo(m: Msg) {
 }
 
 export async function POST(req: Request) {
-  if (!(await marcaValida("evolution", new URL(req.url).searchParams.get("t")))) return Response.json({ ok: false }, { status: 401 });
-  const e = (await req.json().catch(() => ({}))) as { event?: string; data?: unknown };
+  const url = new URL(req.url);
+  if (!(await marcaValida("evolution", url.searchParams.get("t")))) return Response.json({ ok: false }, { status: 401 });
+  const e = (await req.json().catch(() => ({}))) as { event?: string; instance?: string; data?: unknown };
+  const conta = await contaEvolutionPorInstancia(e.instance ?? null, url.searchParams.get("c"));
+  const contaId = conta?.id ?? null;
+  const contaValores = conta ? await valoresEvolutionDaConta(conta) : null;
   const evento = (e.event ?? "").toLowerCase().replace(/_/g, ".");
   const itens = Array.isArray(e.data) ? e.data : e.data ? [e.data] : [];
   if (evento === "presence.update") for (const p of itens) presenca(p as Parameters<typeof presenca>[0]);
-  if (evento === "call") for (const c of itens as Chamada[]) await ligou(c);
+  if (evento === "call") for (const c of itens as Chamada[]) await ligou(c, contaId);
   if (/^messages\.(update|edited|delete)$/.test(evento)) for (const d of itens as Mudou[]) await mudou(evento, d);
   if (evento !== "messages.upsert") return Response.json({ ok: true });
   for (const m of itens as Msg[]) {
@@ -82,7 +87,7 @@ export async function POST(req: Request) {
     }
     const hd = copiaEmHd(x);
     if (hd) {
-      const dados = await buscarArquivo(m)().catch((e) => { console.error("[evolution] a versão em HD não baixou:", e instanceof Error ? e.message : e); return null; });
+      const dados = await buscarArquivo(m, contaValores)().catch((e) => { console.error("[evolution] a versão em HD não baixou:", e instanceof Error ? e.message : e); return null; });
       if (dados) await completarMidia({ id: hd.de, hd: true, tipo: hd.arquivo.tipo, mime: hd.arquivo.mime, base64: dados.toString("base64") });
       continue;
     }
@@ -95,6 +100,7 @@ export async function POST(req: Request) {
     const alt = m.key.remoteJidAlt?.endsWith("@s.whatsapp.net") ? m.key.remoteJidAlt : jid.endsWith("@s.whatsapp.net") ? jid : null;
     await receberMensagem({
       id: m.key.id,
+      contaId,
       destino: jid,
       telefone: alt ? alt.split("@")[0] : null,
       deMim: !!m.key.fromMe,
@@ -105,8 +111,8 @@ export async function POST(req: Request) {
       vistaUnica: lida.tipo === "vista_unica",
       encaminhada: !!ctx?.isForwarded,
       citada: ctx?.stanzaId ? { id: ctx.stanzaId, texto: lerMensagem(ctx.quotedMessage)?.texto ?? "", deMim: false } : null,
-      audio: arq?.tipo === "audio" ? { buscar: buscarArquivo(m), mime: arq.mime } : null,
-      midia: arq && arq.tipo !== "audio" ? { tipo: arq.tipo, mime: arq.mime, buscar: buscarArquivo(m) } : null,
+      audio: arq?.tipo === "audio" ? { buscar: buscarArquivo(m, contaValores), mime: arq.mime } : null,
+      midia: arq && arq.tipo !== "audio" ? { tipo: arq.tipo, mime: arq.mime, buscar: buscarArquivo(m, contaValores) } : null,
     });
   }
   return Response.json({ ok: true });

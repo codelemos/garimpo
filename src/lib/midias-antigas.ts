@@ -59,7 +59,7 @@ type Msg = { externoId: string | null; deMim: boolean; texto: string; midiaArqui
 const SEM_ARQUIVO = /^\[(imagem|vídeo|figurinha|áudio|documento(: .*)?)\]$/;
 
 /** A conversa tem foto ou vídeo sem arquivo: pede ao celular as mensagens de novo (uma vez a cada 10 minutos). true = a caminho. */
-export function midiasACaminho(jid: string | null, msgs: Msg[]): { chegando: boolean; pedir?: () => Promise<void> } {
+export function midiasACaminho(jid: string | null, msgs: Msg[], contaId?: string | null): { chegando: boolean; pedir?: () => Promise<void> } {
   const ultima = msgs.findLastIndex((m) => !m.midiaArquivo && !!m.externoId && SEM_ARQUIVO.test(m.texto));
   if (!jid || ultima < 0) return { chegando: false };
   const pedidos = (estado.pedidosGarimpo ??= new Map());
@@ -71,7 +71,7 @@ export function midiasACaminho(jid: string | null, msgs: Msg[]): { chegando: boo
   return {
     chegando: true,
     pedir: async () => {
-      const c = await whatsapp();
+      const c = await whatsapp(contaId);
       await c?.pedirAntigas?.({ jid, id: ref?.externoId ?? "", deMim: ref?.deMim ?? false, em: (ref?.criadoEm ?? new Date()).toISOString(), quantas: 50 }).catch((e) => console.error("[mídia]", e instanceof Error ? e.message : e));
     },
   };

@@ -6,37 +6,44 @@ import { revalidatePath } from "next/cache";
 import type { Resultado } from "@/components/cliente";
 import { lerPrecos, PRECOS_PADRAO, salvarPrecos, type Precos } from "@/lib/custos";
 import { exigirUsuario } from "@/lib/sessao";
-import { codigoDoGrupo, GRUPOS_AQUECIMENTO, passoDoGrupo, TAREFAS } from "@/lib/aquecimento";
+import { codigoDoGrupo, GRUPOS_AQUECIMENTO, hojeLocal, lerAquecimentoConta, passoDoGrupo, salvarAquecimentoConta, TAREFAS } from "@/lib/aquecimento";
 import { marcarPassoAquecimento, salvarTrava, type IdTrava, type Travas } from "@/lib/travas";
 import { whatsapp, WhatsappIndisponivel } from "@/lib/whatsapp";
 
 const IDS: IdTrava[] = ["aquecimento", "pausa", "modoTeste", "limiteDia", "espacamento", "horario", "iaPorConversa", "iaPorDia", "iaAtraso", "teto"];
 
-export async function ligarTrava(id: IdTrava, ligado: boolean) {
+export async function ligarTrava(id: IdTrava, ligado: boolean, contaId?: string | null) {
   await exigirUsuario();
   if (!IDS.includes(id)) throw new Error(tr("Trava desconhecida."));
+  if (id === "aquecimento" && contaId) {
+    const aq = await lerAquecimentoConta(contaId);
+    await salvarAquecimentoConta(contaId, { ...aq, ligado, inicio: aq.inicio || hojeLocal() });
+    if (ligado) await salvarTrava("aquecimento", { ligado: true });
+    revalidatePath("/", "layout");
+    return;
+  }
   await salvarTrava(id, { ligado } as Partial<Travas[typeof id]>);
   revalidatePath("/", "layout");
 }
 
-export async function marcarPasso(tarefa: string, feito: boolean) {
+export async function marcarPasso(tarefa: string, feito: boolean, contaId?: string | null) {
   await exigirUsuario();
   if (!TAREFAS.has(tarefa)) throw new Error(tr("Passo desconhecido."));
-  await marcarPassoAquecimento(tarefa, feito);
+  await marcarPassoAquecimento(tarefa, feito, contaId);
   revalidatePath("/aquecedor");
 }
 
 /** Entra no grupo com o número conectado. Só aceita os grupos da lista. */
-export async function entrarNoGrupo(link: string, _: Resultado, _f: FormData): Promise<Resultado> {
+export async function entrarNoGrupo(link: string, contaId: string | null, _: Resultado, _f: FormData): Promise<Resultado> {
   await exigirUsuario();
   const g = GRUPOS_AQUECIMENTO.find((x) => x.link === link);
   if (!g) return { ok: false, mensagem: tr("Grupo desconhecido.") };
-  const cliente = await whatsapp();
+  const cliente = await whatsapp(contaId);
   if (!cliente?.entrarGrupo) return { ok: false, mensagem: tr("Entrar com um clique só funciona pelo QR code. Use o convite.") };
   try {
     const r = await cliente.entrarGrupo(codigoDoGrupo(link));
     if (r === "aguardando") return { ok: true, mensagem: tr("Pedido enviado. Falta o dono do grupo aceitar.") };
-    await marcarPassoAquecimento(passoDoGrupo(link), true);
+    await marcarPassoAquecimento(passoDoGrupo(link), true, contaId);
     revalidatePath("/aquecedor");
     return { ok: true, mensagem: r === "entrou" ? tr("Você entrou.") : tr("Você já estava nele.") };
   } catch (e) {
@@ -54,7 +61,18 @@ export async function ajustarTrava(id: IdTrava, _: Resultado, f: FormData): Prom
   if (id === "limiteDia" || id === "iaPorConversa" || id === "iaPorDia") dados.valor = n("valor");
   if (id === "espacamento" || id === "iaAtraso") Object.assign(dados, { minSeg: n("minSeg"), maxSeg: n("maxSeg") });
   if (id === "horario") Object.assign(dados, { inicio: String(f.get("inicio")), fim: String(f.get("fim")), dias: f.getAll("dias").map(Number) });
-  if (id === "aquecimento") dados.inicio = String(f.get("inicio") ?? "");
+  if (id === "aquecimento") {
+    const inicio = String(f.get("inicio") ?? "");
+    const contaId = String(f.get("contaId") ?? "").trim();
+    if (contaId) {
+      const aq = await lerAquecimentoConta(contaId);
+      const valida = /^\d{4}-\d{2}-\d{2}$/.test(inicio) && !Number.isNaN(Date.parse(inicio)) && inicio <= hojeLocal();
+      await salvarAquecimentoConta(contaId, { ...aq, inicio: valida ? inicio : aq.inicio || hojeLocal() });
+      revalidatePath("/", "layout");
+      return { ok: true, mensagem: tr("Salvo.") };
+    }
+    dados.inicio = inicio;
+  }
   if (id === "teto") dados.reaisDia = n("reaisDia");
   await salvarTrava(id, dados as Partial<Travas[typeof id]>);
   revalidatePath("/", "layout");

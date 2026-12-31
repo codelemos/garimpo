@@ -4,12 +4,34 @@ import { fora, http, sem } from "@/lib/whatsapp/comum";
 import type { ClienteWhatsapp, OpcoesMensagem, Situacao } from "@/lib/whatsapp/contrato";
 
 /** O VERSAO de servicos/whatsapp/src/index.ts que este painel espera. */
-const VERSAO_SERVICO = 4;
+const VERSAO_SERVICO = 5;
 
-/** Baileys: o serviço local servicos/whatsapp, conectado por QR code. */
-export function baileys(v: Valores): ClienteWhatsapp {
+const headersBaileys = (v: Valores, contaId = "padrao") => ({
+  "content-type": "application/json",
+  "x-whatsapp-token": String(v.token || ""),
+  "x-whatsapp-conta": contaId,
+});
+
+/** Consulta o estado de todas as sessões Baileys em uma única chamada. */
+export async function estadosBaileys(v: Valores): Promise<{ versao: number; contas: Record<string, Omit<Situacao, "provedor">> } | { erro: string }> {
   const base = sem(String(v.url || "http://127.0.0.1:4320"));
-  const h = { "content-type": "application/json", "x-whatsapp-token": String(v.token || "") };
+  try {
+    return await http<{ versao: number; contas: Record<string, Omit<Situacao, "provedor">> }>(`${base}/estados`, { headers: headersBaileys(v), timeoutMs: 4000 });
+  } catch (e) {
+    return { erro: tr("O serviço servicos/whatsapp não respondeu em {0}. Rode \"npm run tudo\" ou \"npm start\" dentro de servicos/whatsapp. ({1})", base, e instanceof Error ? e.message : String(e)) };
+  }
+}
+
+/** Desconecta e apaga a sessão de uma conta no serviço Baileys. */
+export async function removerSessaoBaileys(v: Valores, contaId: string): Promise<void> {
+  const base = sem(String(v.url || "http://127.0.0.1:4320"));
+  await http(`${base}/remover`, { method: "POST", headers: headersBaileys(v, contaId), body: "{}", timeoutMs: 15_000 }).catch(() => null);
+}
+
+/** Baileys: o serviço local servicos/whatsapp, conectado por QR code (suporta múltiplas contas). */
+export function baileys(v: Valores, contaId = "padrao"): ClienteWhatsapp {
+  const base = sem(String(v.url || "http://127.0.0.1:4320"));
+  const h = headersBaileys(v, contaId);
   const situ = (s: Omit<Situacao, "provedor">): Situacao => ({ provedor: "baileys", ...s });
   const extras = (o?: OpcoesMensagem) => ({ citar: o?.citar ?? null, encaminhada: !!o?.encaminhada });
   const mandar = async (rota: string, corpo: unknown, timeoutMs: number) => {

@@ -16,6 +16,36 @@ import { inicioDoDia } from "@/lib/regras";
 
 export type ConfigAquecimento = { ligado: boolean; inicio: string; numero: string | null; feitos: string[] };
 
+/** Lê o aquecimento individual de uma conta (cai no estado global como base se a conta ainda não tiver o próprio). */
+export async function lerAquecimentoConta(contaId: string): Promise<ConfigAquecimento> {
+  const [conta, { lerTravas }] = await Promise.all([
+    db.contaWhatsapp.findUnique({ where: { id: contaId }, select: { aquecimento: true, numero: true } }),
+    import("@/lib/travas"),
+  ]);
+  const globalAq = (await lerTravas()).aquecimento;
+  if (!conta?.aquecimento) {
+    return { ligado: globalAq.ligado, inicio: globalAq.inicio || hojeLocal(), numero: conta?.numero ?? null, feitos: [] };
+  }
+  try {
+    const parsed = JSON.parse(conta.aquecimento) as Partial<ConfigAquecimento>;
+    return {
+      ligado: parsed.ligado ?? globalAq.ligado,
+      inicio: parsed.inicio || globalAq.inicio || hojeLocal(),
+      numero: parsed.numero ?? conta.numero ?? null,
+      feitos: Array.isArray(parsed.feitos) ? parsed.feitos : [],
+    };
+  } catch {
+    return { ligado: globalAq.ligado, inicio: globalAq.inicio || hojeLocal(), numero: conta.numero ?? null, feitos: [] };
+  }
+}
+
+export async function salvarAquecimentoConta(contaId: string, cfg: ConfigAquecimento) {
+  await db.contaWhatsapp.update({
+    where: { id: contaId },
+    data: { aquecimento: JSON.stringify(cfg) },
+  });
+}
+
 export const DIAS_QUIETO = 3;
 export const DIAS_CONVERSA = 10;
 const PRIMEIRO_LIMITE = 3;
@@ -70,13 +100,13 @@ export function calcularFreio(c: { contatados: number; responderam: number; para
   return "nenhum";
 }
 
-export async function situacaoAquecimento(cfg: ConfigAquecimento, agora = new Date()) {
+export async function situacaoAquecimento(cfg: ConfigAquecimento, agora = new Date(), contaId?: string | null) {
   const teto = (await configConversa()).limiteDia;
   const dia = diaDoNumero(cfg.inicio, agora);
   const semana = new Date(agora.getTime() - 7 * DIA_MS);
   const ontem = new Date(agora.getTime() - DIA_MS);
   const recentes = await db.negocio.findMany({
-    where: { contatadoEm: { gte: semana }, eventos: { some: { tipo: "MENSAGEM_ENVIADA" } } },
+    where: { contatadoEm: { gte: semana }, ...(contaId ? { whatsappContaId: contaId } : {}), eventos: { some: { tipo: "MENSAGEM_ENVIADA" } } },
     select: { contatadoEm: true, eventos: { where: { OR: [{ tipo: "RESPOSTA_RECEBIDA" }, { tipo: "NOTA", agente: "CONVERSA" }] }, select: { tipo: true, automatica: true, texto: true, criadoEm: true } } },
   });
   // Quem escreveu primeiro não é contato frio: responder não gasta a cota nem entra na conta.

@@ -1,15 +1,12 @@
 /**
- * WhatsApp do Garimpo — serviço local (127.0.0.1 por padrão; WHATSAPP_HOST=0.0.0.0 no Docker).
+ * WhatsApp do Garimpo — serviço local multi-sessão (127.0.0.1 por padrão; WHATSAPP_HOST=0.0.0.0 no Docker).
  *
- * - Uma sessão Baileys, salva em disco (.sessao/). Conecta por QR code, mostrado na página Conversas.
+ * - Suporta múltiplas sessões Baileys simultâneas, salvas em disco (.sessao/<contaId>/).
+ * - Cada requisição HTTP escolhe a conta pelo cabeçalho x-whatsapp-conta (ou ?conta=); sem ele, usa "padrao".
+ * - Sessão legada na raiz de .sessao/ é migrada automaticamente para .sessao/padrao/ ao subir.
  * - A Garimpo fala com ele por HTTP com o cabeçalho x-whatsapp-token (= WHATSAPP_TOKEN).
- * - Só recebe e envia: avisa a Garimpo do que chega (POST /api/whatsapp/baileys…) e
- *   faz o que a Garimpo mandar (POST /enviar, /reagir…). Quem decide o que dizer é o agente externo, pela
- *   API da Garimpo. Sem banco aqui.
- *
- * Números: a Garimpo guarda só dígitos com DDD (sem o 55). Para enviar, /verificar acha o JID que
- * o WhatsApp aceita (com e sem o nono dígito, via onWhatsApp). Conversa que chega por @lid tem o
- * telefone resolvido pelo remoteJidAlt ou pelo mapa LID→PN do Baileys.
+ * - Só recebe e envia: avisa a Garimpo do que chega (POST /api/whatsapp/baileys…) levando contaId, e
+ *   faz o que a Garimpo mandar (POST /enviar, /reagir…). Sem banco aqui.
  */
 import http from "node:http";
 import path from "node:path";
@@ -54,6 +51,8 @@ const SESSAO_DIR = path.resolve(process.cwd(), ".sessao");
 const MAX_BODY_BYTES = 20_000;
 /** Voz, foto, vídeo e documento vão em base64. */
 const MAX_ARQUIVO_BYTES = 30_000_000;
+const CONTA_PADRAO = "padrao";
+const CONTA_RE = /^[a-zA-Z0-9_-]{1,64}$/;
 
 type Estado = "desconectado" | "aguardando_qr" | "reconectando" | "conectado";
 
@@ -63,59 +62,124 @@ for (const n of ["info", "warn"] as const) {
   const original = console[n].bind(console);
   console[n] = (...a: unknown[]) => original(...a.filter((x) => typeof x !== "object" || x instanceof Error));
 }
-let sock: WASocket | null = null;
-let estado: Estado = "desconectado";
-let qr: string | null = null;
-let numero: string | null = null;
-let iniciando = false;
-let tentativas = 0;
+
 let desligando = false;
-/** Conversas antigas que chegaram depois do QR (só para mostrar na tela). */
-let trazidas = new Set<string>();
-let lotesNaFila = 0;
-let filaHistorico: Promise<unknown> = Promise.resolve();
-let filaMidia: Promise<unknown> = Promise.resolve();
-const fimDaLigacao = new Map<string, string>();
-const telefones = new Map<string, string>();
-/** Ids que este serviço enviou: o eco deles em messages.upsert não volta para a Garimpo. */
-const enviados = new Set<string>();
-/** Mensagens que não abriram, esperando a segunda via. */
-const esperando = new Map<string, ReturnType<typeof setTimeout>>();
 /** O painel renova a cada 40 s. */
 const ACOMPANHA_MS = Number(process.env.WHATSAPP_ACOMPANHA_MS) || 70_000;
 const ESPERA_CHAVE = Number(process.env.WHATSAPP_ESPERA_MS) || 45_000;
 /** Sobe quando o painel passa a depender de algo novo daqui (ver VERSAO_SERVICO no painel). */
-const VERSAO = 4;
+const VERSAO = 5;
 
 const dorme = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const digitos = (s: string) => s.replace(/\D/g, "");
+
+type Sessao = {
+  id: string;
+  dir: string;
+  sock: WASocket | null;
+  estado: Estado;
+  qr: string | null;
+  numero: string | null;
+  iniciando: boolean;
+  tentativas: number;
+  trazidas: Set<string>;
+  lotesNaFila: number;
+  filaHistorico: Promise<unknown>;
+  filaMidia: Promise<unknown>;
+  filaPresenca: Promise<unknown>;
+  fimDaLigacao: Map<string, string>;
+  telefones: Map<string, string>;
+  enviados: Set<string>;
+  esperando: Map<string, ReturnType<typeof setTimeout>>;
+  online: WASocket | null;
+  onlineAte: number;
+  relogioOnline: ReturnType<typeof setTimeout> | undefined;
+  acompanhadas: Set<string>;
+};
+
+const sessoes = new Map<string, Sessao>();
+
+function sessaoDe(contaId: string): Sessao {
+  const id = CONTA_RE.test(contaId) ? contaId : CONTA_PADRAO;
+  let s = sessoes.get(id);
+  if (!s) {
+    s = {
+      id,
+      dir: path.join(SESSAO_DIR, id),
+      sock: null,
+      estado: "desconectado",
+      qr: null,
+      numero: null,
+      iniciando: false,
+      tentativas: 0,
+      trazidas: new Set(),
+      lotesNaFila: 0,
+      filaHistorico: Promise.resolve(),
+      filaMidia: Promise.resolve(),
+      filaPresenca: Promise.resolve(),
+      fimDaLigacao: new Map(),
+      telefones: new Map(),
+      enviados: new Set(),
+      esperando: new Map(),
+      online: null,
+      onlineAte: 0,
+      relogioOnline: undefined,
+      acompanhadas: new Set(),
+    };
+    sessoes.set(id, s);
+  }
+  return s;
+}
+
+const resumoSessao = (s: Sessao) => ({
+  estado: s.estado,
+  qr: s.qr,
+  numero: s.numero,
+  historico: { conversas: s.trazidas.size, chegando: s.lotesNaFila > 0 },
+});
+
+function contaDoPedido(req: http.IncomingMessage, url: URL): string {
+  const header = req.headers["x-whatsapp-conta"];
+  const raw = (typeof header === "string" && header.trim()) || url.searchParams.get("conta")?.trim() || CONTA_PADRAO;
+  if (!CONTA_RE.test(raw)) throw new HttpError(400, { motivo: "conta_invalida" });
+  return raw;
+}
 
 // ---------------------------------------------------------------------------
 // Sessão
 // ---------------------------------------------------------------------------
 
-async function temSessaoSalva() {
-  try { await fs.access(path.join(SESSAO_DIR, "creds.json")); return true; } catch { return false; }
+async function temSessaoSalva(dir: string) {
+  try { await fs.access(path.join(dir, "creds.json")); return true; } catch { return false; }
 }
 
-/**
- * Esvazia a pasta da sessão sem apagar a própria pasta: no Docker ela é o ponto
- * de montagem do volume, e remover um ponto de montagem dá EBUSY.
- */
-async function limparSessao() {
+/** Migra uma sessão antiga (salva direto em .sessao/) para .sessao/padrao/. */
+async function migrarSessaoLegada() {
+  if (!(await temSessaoSalva(SESSAO_DIR))) return;
+  const destino = path.join(SESSAO_DIR, CONTA_PADRAO);
+  if (await temSessaoSalva(destino)) return;
+  await fs.mkdir(destino, { recursive: true });
+  for (const entrada of await fs.readdir(SESSAO_DIR, { withFileTypes: true })) {
+    if (entrada.isDirectory()) continue;
+    await fs.rename(path.join(SESSAO_DIR, entrada.name), path.join(destino, entrada.name));
+  }
+  console.log(`[whatsapp] sessão legada migrada para .sessao/${CONTA_PADRAO}/`);
+}
+
+async function limparSessao(dir: string) {
   try {
-    for (const nome of await fs.readdir(SESSAO_DIR)) await fs.rm(path.join(SESSAO_DIR, nome), { recursive: true, force: true });
+    for (const nome of await fs.readdir(dir)) await fs.rm(path.join(dir, nome), { recursive: true, force: true });
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== "ENOENT") console.error("[whatsapp] não consegui limpar a sessão salva:", e);
   }
 }
 
-async function conectar() {
-  if (iniciando || (sock && estado !== "desconectado")) return;
-  iniciando = true;
+async function conectar(sessao: Sessao) {
+  if (sessao.iniciando || (sessao.sock && sessao.estado !== "desconectado")) return;
+  sessao.iniciando = true;
   try {
-    await fs.mkdir(SESSAO_DIR, { recursive: true });
-    const { state, saveCreds } = await useMultiFileAuthState(SESSAO_DIR);
+    await fs.mkdir(sessao.dir, { recursive: true });
+    const { state, saveCreds } = await useMultiFileAuthState(sessao.dir);
     const { version } = await fetchLatestBaileysVersion().catch(() => ({ version: undefined }));
     const s = makeWASocket({
       ...(version ? { version } : {}),
@@ -125,111 +189,121 @@ async function conectar() {
       markOnlineOnConnect: false,
       syncFullHistory: false,
     });
-    sock = s;
-    online = null;
-    acompanhadas.clear();
-    if (estado === "desconectado") estado = "reconectando";
+    sessao.sock = s;
+    sessao.online = null;
+    sessao.acompanhadas.clear();
+    if (sessao.estado === "desconectado") sessao.estado = "reconectando";
 
     s.ev.on("creds.update", saveCreds);
 
     s.ev.on("connection.update", async (u) => {
-      if (sock !== s) return;
+      if (sessao.sock !== s) return;
       if (u.qr) {
-        estado = "aguardando_qr";
-        qr = await QRCode.toDataURL(u.qr, { margin: 1, width: 320 }).catch(() => null);
+        sessao.estado = "aguardando_qr";
+        sessao.qr = await QRCode.toDataURL(u.qr, { margin: 1, width: 320 }).catch(() => null);
       }
       if (u.connection === "open") {
-        estado = "conectado";
-        qr = null;
-        tentativas = 0;
-        numero = s.user?.id ? digitos(s.user.id.split(":")[0]!.split("@")[0]!) : null;
-        console.log(`[whatsapp] conectado como ${numero ?? "?"}`);
+        sessao.estado = "conectado";
+        sessao.qr = null;
+        sessao.tentativas = 0;
+        sessao.numero = s.user?.id ? digitos(s.user.id.split(":")[0]!.split("@")[0]!) : null;
+        console.log(`[whatsapp:${sessao.id}] conectado como ${sessao.numero ?? "?"}`);
       }
       if (u.connection === "close") {
         const codigo = (u.lastDisconnect?.error as { output?: { statusCode?: number } } | undefined)?.output?.statusCode;
-        sock = null;
+        sessao.sock = null;
         if (codigo === DisconnectReason.loggedOut || codigo === DisconnectReason.badSession) {
-          console.log("[whatsapp] sessão encerrada no celular; apagando sessão salva");
-          await limparSessao();
-          estado = "desconectado";
-          qr = null;
-          numero = null;
+          console.log(`[whatsapp:${sessao.id}] sessão encerrada no celular; apagando sessão salva`);
+          await limparSessao(sessao.dir);
+          sessao.estado = "desconectado";
+          sessao.qr = null;
+          sessao.numero = null;
           return;
         }
         if (desligando) return;
         // QR expirado sem leitura: volta para desconectado e espera alguém pedir de novo.
-        if (estado === "aguardando_qr" && codigo === DisconnectReason.timedOut) {
-          estado = "desconectado";
-          qr = null;
+        if (sessao.estado === "aguardando_qr" && codigo === DisconnectReason.timedOut) {
+          sessao.estado = "desconectado";
+          sessao.qr = null;
           return;
         }
-        estado = "reconectando";
-        tentativas += 1;
-        const espera = Math.min(60_000, 2_000 * 2 ** Math.min(tentativas, 5));
-        console.log(`[whatsapp] caiu (código ${codigo ?? "?"}); reconectando em ${Math.round(espera / 1000)} s`);
-        setTimeout(() => { void conectar(); }, espera);
+        if (!sessoes.has(sessao.id)) return;
+        sessao.estado = "reconectando";
+        sessao.tentativas += 1;
+        const espera = Math.min(60_000, 2_000 * 2 ** Math.min(sessao.tentativas, 5));
+        console.log(`[whatsapp:${sessao.id}] caiu (código ${codigo ?? "?"}); reconectando em ${Math.round(espera / 1000)} s`);
+        setTimeout(() => { if (sessoes.has(sessao.id)) void conectar(sessao); }, espera);
       }
     });
 
     s.ev.on("messaging-history.set", (p) => {
-      const conversas = conversasDoPacote(p, telefones, (m) => { const l = ler(m); return l && { ...l, ...extrasDa(m) }; });
-      levarHistorico({ conversas, nomes: nomesDe(p.contacts) });
-      levarMidias(s, p.messages, conversas);
+      const conversas = conversasDoPacote(p, sessao.telefones, (m) => { const l = ler(m); return l && { ...l, ...extrasDa(sessao, m) }; });
+      levarHistorico(sessao, { conversas, nomes: nomesDe(sessao, p.contacts) });
+      levarMidias(sessao, s, p.messages, conversas);
     });
-    s.ev.on("lid-mapping.update", (m) => { telefones.set(jidNormalizedUser(m.lid), digitos(m.pn.split("@")[0]!.split(":")[0]!)); });
-    s.ev.on("contacts.upsert", (cs) => levarHistorico({ conversas: [], nomes: nomesDe(cs) }));
+    s.ev.on("lid-mapping.update", (m) => { sessao.telefones.set(jidNormalizedUser(m.lid), digitos(m.pn.split("@")[0]!.split(":")[0]!)); });
+    s.ev.on("contacts.upsert", (cs) => levarHistorico(sessao, { conversas: [], nomes: nomesDe(sessao, cs) }));
 
     s.ev.on("messages.upsert", ({ messages, type }) => {
       if (type !== "notify" && type !== "append") return;
-      for (const m of messages) void repassar(s, m);
+      for (const m of messages) void repassar(sessao, s, m);
     });
-    s.ev.on("presence.update", ({ id, presences }) => { const p = Object.values(presences)[0]; if (p && pessoa(id)) void presencaMudou(s, id, p); });
+    s.ev.on("presence.update", ({ id, presences }) => { const p = Object.values(presences)[0]; if (p && pessoa(id)) void presencaMudou(sessao, s, id, p); });
     s.ev.on("messages.reaction", (rs) => {
-      for (const r of rs) if (r.key.id && pessoa(r.key.remoteJid)) void mudou({ id: r.key.id, tipo: "reacao", emoji: r.reaction.text ?? "", deMim: Boolean(r.reaction.key?.fromMe) });
+      for (const r of rs) if (r.key.id && pessoa(r.key.remoteJid)) void mudou(sessao, { id: r.key.id, tipo: "reacao", emoji: r.reaction.text ?? "", deMim: Boolean(r.reaction.key?.fromMe) });
     });
     s.ev.on("messages.update", (us) => {
       for (const u of us) {
         if (!u.key.id || !pessoa(u.key.remoteJid)) continue;
         const editada = u.update.message?.editedMessage?.message;
-        if (u.update.messageStubType === proto.WebMessageInfo.StubType.REVOKE) void mudou({ id: u.key.id, tipo: "apagada" });
+        if (u.update.messageStubType === proto.WebMessageInfo.StubType.REVOKE) void mudou(sessao, { id: u.key.id, tipo: "apagada" });
         else if (editada) {
           const texto = lerMensagem(editada)?.texto;
-          if (texto) void mudou({ id: u.key.id, tipo: "edicao", texto: texto.slice(0, MAX_TEXTO) });
+          if (texto) void mudou(sessao, { id: u.key.id, tipo: "edicao", texto: texto.slice(0, MAX_TEXTO) });
         } else if (u.key.fromMe && u.update.status != null) {
           const entrega = ({ 0: "FALHOU", 2: "ENVIADA", 3: "ENTREGUE", 4: "LIDA", 5: "LIDA" } as Record<number, string>)[u.update.status];
-          if (entrega) void mudou({ id: u.key.id, tipo: "entrega", entrega });
+          if (entrega) void mudou(sessao, { id: u.key.id, tipo: "entrega", entrega });
         }
       }
     });
     // O aviso de fim traz o motivo (atendeu ou recusou no celular), mas o Baileys não repassa.
     s.ws.on("CB:call", (no: BinaryNode) => {
       const fim = getBinaryNodeChild(no, "terminate");
-      if (fim?.attrs["call-id"] && fim.attrs.reason) fimDaLigacao.set(fim.attrs["call-id"], fim.attrs.reason);
-      if (fimDaLigacao.size > 200) fimDaLigacao.delete(fimDaLigacao.keys().next().value!);
+      if (fim?.attrs["call-id"] && fim.attrs.reason) sessao.fimDaLigacao.set(fim.attrs["call-id"], fim.attrs.reason);
+      if (sessao.fimDaLigacao.size > 200) sessao.fimDaLigacao.delete(sessao.fimDaLigacao.keys().next().value!);
     });
-    s.ev.on("call", (cs) => { for (const c of cs) void ligou(s, c); });
+    s.ev.on("call", (cs) => { for (const c of cs) void ligou(sessao, s, c); });
     // Visualização única e algumas mensagens de empresa não chegam em aparelho conectado: o WhatsApp só avisa que existem.
     s.ws.on("CB:message", (no: BinaryNode) => {
       const falta = getBinaryNodeChild(no, "unavailable")?.attrs.type ?? "";
       if (!/view_once|hosted|bot/.test(falta) || !pessoa(no.attrs.from) || !no.attrs.id) return;
       const deMim = Boolean(no.attrs.recipient);
-      void soAviso(s, /view_once/.test(falta), { remoteJid: deMim ? no.attrs.recipient : no.attrs.from, remoteJidAlt: no.attrs.sender_pn, fromMe: deMim, id: no.attrs.id }, no.attrs.notify ?? null, Number(no.attrs.t ?? 0));
+      void soAviso(sessao, s, /view_once/.test(falta), { remoteJid: deMim ? no.attrs.recipient : no.attrs.from, remoteJidAlt: no.attrs.sender_pn, fromMe: deMim, id: no.attrs.id }, no.attrs.notify ?? null, Number(no.attrs.t ?? 0));
     });
   } finally {
-    iniciando = false;
+    sessao.iniciando = false;
   }
 }
 
-async function desconectar() {
-  const s = sock;
-  sock = null;
-  estado = "desconectado";
-  qr = null;
-  numero = null;
-  trazidas = new Set();
-  telefones.clear();
+async function desconectar(sessao: Sessao) {
+  const s = sessao.sock;
+  sessao.sock = null;
+  sessao.estado = "desconectado";
+  sessao.qr = null;
+  sessao.numero = null;
+  sessao.trazidas = new Set();
+  sessao.telefones.clear();
+  clearTimeout(sessao.relogioOnline);
+  sessao.online = null;
+  sessao.acompanhadas.clear();
   if (s) await s.logout().catch(() => s.end(undefined));
-  await limparSessao();
+  await limparSessao(sessao.dir);
+}
+
+async function remover(sessao: Sessao) {
+  sessoes.delete(sessao.id);
+  await desconectar(sessao);
+  await fs.rm(sessao.dir, { recursive: true, force: true }).catch(() => {});
 }
 
 // ---------------------------------------------------------------------------
@@ -239,81 +313,75 @@ async function desconectar() {
 /** Conversa de gente: grupo, status, canal e lista de transmissão ficam de fora. */
 const pessoa = (jid?: string | null): jid is string => !!jid && !isJidGroup(jid) && !isJidBroadcast(jid) && !isJidStatusBroadcast(jid) && !isJidNewsletter(jid);
 
-const mudou = (corpo: Record<string, unknown>) => avisarApp("/api/whatsapp/baileys/mudou", corpo, 3);
+const mudou = (sessao: Sessao, corpo: Record<string, unknown>) => avisarApp(sessao.id, "/api/whatsapp/baileys/mudou", corpo, 3);
 
 // ---------------------------------------------------------------------------
 // Presença: digitando, gravando, online
 // ---------------------------------------------------------------------------
 
 const PRESENCA: Record<string, string> = { available: "online", unavailable: "offline", composing: "digitando", recording: "gravando", paused: "online" };
-let filaPresenca: Promise<unknown> = Promise.resolve();
 /** Na ordem em que aconteceu e sem insistir: presença atrasada não serve. */
-async function presencaMudou(s: WASocket, id: string, p: { lastKnownPresence: string; lastSeen?: number | null }) {
-  filaPresenca = filaPresenca.then(async () => {
+async function presencaMudou(sessao: Sessao, s: WASocket, id: string, p: { lastKnownPresence: string; lastSeen?: number | null }) {
+  sessao.filaPresenca = sessao.filaPresenca.then(async () => {
     const jid = jidNormalizedUser(id);
-    // A conversa no painel pode estar pelo número ou pelo código interno: vão os dois.
     const mapa = s.signalRepository.lidMapping;
     const outro = await (jid.endsWith("@lid") ? mapa.getPNForLID(jid) : mapa.getLIDForPN(jid)).catch(() => null);
-    await avisarApp("/api/whatsapp/baileys/mudou", { presenca: { destinos: [jid, ...(outro ? [jidNormalizedUser(outro)] : [])], estado: PRESENCA[p.lastKnownPresence] ?? "offline", visto: p.lastSeen ? new Date(p.lastSeen * 1000).toISOString() : null } }, 1);
+    await avisarApp(sessao.id, "/api/whatsapp/baileys/mudou", { presenca: { destinos: [jid, ...(outro ? [jidNormalizedUser(outro)] : [])], estado: PRESENCA[p.lastKnownPresence] ?? "offline", visto: p.lastSeen ? new Date(p.lastSeen * 1000).toISOString() : null } }, 1);
   });
 }
 
-let online: WASocket | null = null;
-let onlineAte = 0;
-let relogioOnline: ReturnType<typeof setTimeout> | undefined;
-const acompanhadas = new Set<string>();
 /**
  * O WhatsApp só mostra quem digita para quem está online, e com um aparelho online o celular para
  * de apitar. Por isso é por pouco tempo: acabou o prazo, volta a offline.
  */
-async function ficarOnline(s: WASocket, ms: number) {
-  onlineAte = Math.max(onlineAte, Date.now() + ms);
-  clearTimeout(relogioOnline);
-  relogioOnline = setTimeout(() => {
-    acompanhadas.clear();
-    if (online && online === sock) void online.sendPresenceUpdate("unavailable").catch(() => {});
-    online = null;
-  }, onlineAte - Date.now());
-  if (online === s) return;
-  online = s;
-  await s.sendPresenceUpdate("available").catch(() => { online = null; });
+async function ficarOnline(sessao: Sessao, s: WASocket, ms: number) {
+  sessao.onlineAte = Math.max(sessao.onlineAte, Date.now() + ms);
+  clearTimeout(sessao.relogioOnline);
+  sessao.relogioOnline = setTimeout(() => {
+    sessao.acompanhadas.clear();
+    if (sessao.online && sessao.online === sessao.sock) void sessao.online.sendPresenceUpdate("unavailable").catch(() => {});
+    sessao.online = null;
+  }, sessao.onlineAte - Date.now());
+  if (sessao.online === s) return;
+  sessao.online = s;
+  await s.sendPresenceUpdate("available").catch(() => { sessao.online = null; });
 }
 
 /** Uma conversa aberta no painel: enquanto ele renovar, chega o que a pessoa está fazendo. */
-async function acompanhar(jid: string) {
-  const s = ligado();
-  await ficarOnline(s, ACOMPANHA_MS);
-  if (acompanhadas.has(jid)) return;
-  acompanhadas.add(jid);
+async function acompanhar(sessao: Sessao, jid: string) {
+  const s = ligado(sessao);
+  await ficarOnline(sessao, s, ACOMPANHA_MS);
+  if (sessao.acompanhadas.has(jid)) return;
+  sessao.acompanhadas.add(jid);
   await s.presenceSubscribe(jid);
 }
 
-async function digitar(jid: string, oque: "digitando" | "gravando" | "parou") {
-  const s = ligado();
-  if (oque !== "parou") await ficarOnline(s, 10_000);
+async function digitar(sessao: Sessao, jid: string, oque: "digitando" | "gravando" | "parou") {
+  const s = ligado(sessao);
+  if (oque !== "parou") await ficarOnline(sessao, s, 10_000);
   await s.sendPresenceUpdate(({ digitando: "composing", gravando: "recording", parou: "paused" } as const)[oque], jid);
 }
 
 /** Alguém ligando. O som não passa por aqui: dá para avisar e recusar. */
-async function ligou(s: WASocket, c: WACallEvent) {
+async function ligou(sessao: Sessao, s: WASocket, c: WACallEvent) {
   const estadoDa = ({ offer: c.offline ? "PERDIDA" : "TOCANDO", accept: "ATENDIDA", reject: "RECUSADA", timeout: "PERDIDA", terminate: "PERDIDA" } as Record<string, string>)[c.status];
-  const motivo = fimDaLigacao.get(c.id) ?? "";
+  const motivo = sessao.fimDaLigacao.get(c.id) ?? "";
   const estadoFinal = c.status !== "terminate" ? estadoDa : /accept/.test(motivo) ? "ATENDIDA" : /reject|decline/.test(motivo) ? "RECUSADA" : estadoDa;
   const jid = jidNormalizedUser(c.chatId || c.from);
   if (!estadoDa || !pessoa(jid) || [s.user?.id, s.user?.lid].some((eu) => eu && jidNormalizedUser(eu) === jidNormalizedUser(c.from))) return;
   const telefone = c.callerPn ? digitos(c.callerPn.split("@")[0]!) : jid.endsWith("@lid") ? await telefoneDoLid(s, jid) : digitos(jid.split("@")[0]!);
-  await avisarApp("/api/whatsapp/baileys/mudou", { ligacao: { id: c.id, de: c.from, destino: jid, telefone, video: Boolean(c.isVideo), grupo: Boolean(c.isGroup), estado: estadoFinal, em: c.date.toISOString() } }, 3);
+  await avisarApp(sessao.id, "/api/whatsapp/baileys/mudou", { ligacao: { id: c.id, de: c.from, destino: jid, telefone, video: Boolean(c.isVideo), grupo: Boolean(c.isGroup), estado: estadoFinal, em: c.date.toISOString() } }, 3);
 }
 
-async function soAviso(s: WASocket, vistaUnica: boolean, key: WAMessage["key"], nome: string | null, ts: number) {
+async function soAviso(sessao: Sessao, s: WASocket, vistaUnica: boolean, key: WAMessage["key"], nome: string | null, ts: number) {
   const jid = key.remoteJid!;
-  await avisarApp("/api/whatsapp/baileys", { id: key.id, jid: jidNormalizedUser(jid), telefone: await telefoneDo(s, { key } as WAMessage), deMim: Boolean(key.fromMe), nome, texto: vistaUnica ? "[visualização única]" : SO_NO_CELULAR, tipo: vistaUnica ? "vista_unica" : "desconhecida", vistaUnica, em: new Date(ts > 0 ? ts * 1000 : Date.now()).toISOString() });
+  await avisarApp(sessao.id, "/api/whatsapp/baileys", { id: key.id, jid: jidNormalizedUser(jid), telefone: await telefoneDo(s, { key } as WAMessage), deMim: Boolean(key.fromMe), nome, texto: vistaUnica ? "[visualização única]" : SO_NO_CELULAR, tipo: vistaUnica ? "vista_unica" : "desconhecida", vistaUnica, em: new Date(ts > 0 ? ts * 1000 : Date.now()).toISOString() });
 }
 
 /** Mensagem que esta responde, e se veio encaminhada. */
-function extrasDa(m: WAMessage) {
+function extrasDa(sessao: Sessao, m: WAMessage) {
   const ctx = contextoDe(m.message);
-  const eu = [sock?.user?.id, sock?.user?.lid];
+  const eu = [sessao.sock?.user?.id, sessao.sock?.user?.lid];
   const citada = ctx?.stanzaId && ctx.quotedMessage ? { id: ctx.stanzaId as string, texto: (lerMensagem(ctx.quotedMessage)?.texto ?? "").slice(0, 300), deMim: eu.some((x) => x && ctx.participant && jidNormalizedUser(x) === jidNormalizedUser(ctx.participant)) } : null;
   return { citada, encaminhada: Boolean(ctx?.isForwarded) };
 }
@@ -327,7 +395,7 @@ async function telefoneDoLid(s: WASocket, jid: string): Promise<string | null> {
   return pn ? digitos(pn.split("@")[0]!.split(":")[0]!) : null;
 }
 
-/** Telefone (só dígitos, com 55) de quem está do outro lado. Conversa por @lid usa o PN alternativo. */
+/** Telefone (só dígitos, com código do país) de quem está do outro lado. Conversa por @lid usa o PN alternativo. */
 async function telefoneDo(s: WASocket, m: WAMessage): Promise<string | null> {
   const jid = m.key.remoteJid ?? "";
   if (jid.endsWith("@s.whatsapp.net")) return digitos(jid.split("@")[0]!);
@@ -349,32 +417,32 @@ async function baixar(s: WASocket, m: WAMessage, a: Arquivo): Promise<string | n
 }
 
 /** Foto, vídeo e áudio das conversas antigas: depois dos textos, um por vez, do mais novo ao mais velho. */
-function levarMidias(s: WASocket, mensagens: WAMessage[], conversas: ConversaAntiga[]) {
+function levarMidias(sessao: Sessao, s: WASocket, mensagens: WAMessage[], conversas: ConversaAntiga[]) {
   const valem = new Set(conversas.flatMap((c) => c.mensagens.map((m) => m.id)));
   const lista = mensagens.filter((m) => m.key?.id && valem.has(m.key.id)).flatMap((m): { m: WAMessage; a: Arquivo; de?: string }[] => { const a = arquivoDa(m.message); return a ? [{ m, a }] : []; });
   // A cópia em HD entra no lugar da versão leve da mesma foto.
   for (const m of mensagens) { const hd = copiaEmHd(m.message); if (hd && valem.has(hd.de)) lista.push({ m, a: hd.arquivo, de: hd.de }); }
   lista.sort((x, y) => Number(y.m.messageTimestamp ?? 0) - Number(x.m.messageTimestamp ?? 0));
   for (const { m, a, de } of lista.slice(0, 400)) {
-    filaMidia = filaMidia.then(async () => {
-      await filaHistorico;
-      if (sock !== s) return;
+    sessao.filaMidia = sessao.filaMidia.then(async () => {
+      await sessao.filaHistorico;
+      if (sessao.sock !== s) return;
       try {
         const base64 = await baixar(s, m, a);
-        if (base64) await avisarApp("/api/whatsapp/baileys/historico", { midia: { id: de ?? m.key.id, hd: !!de, tipo: a.tipo, mime: a.mime, base64 } }, 3);
+        if (base64) await avisarApp(sessao.id, "/api/whatsapp/baileys/historico", { midia: { id: de ?? m.key.id, hd: !!de, tipo: a.tipo, mime: a.mime, base64 } }, 3);
       } catch (e) {
-        console.error(`[whatsapp] ${a.tipo} antigo não baixou:`, e instanceof Error ? e.message : e);
+        console.error(`[whatsapp:${sessao.id}] ${a.tipo} antigo não baixou:`, e instanceof Error ? e.message : e);
       }
     });
   }
 }
 
 /** Foto de perfil no tamanho inteiro. null = não tem, ou só mostra para os contatos. */
-async function foto(jid: string): Promise<string | null> {
-  if (!sock || estado !== "conectado") throw new HttpError(409, { motivo: "desconectado" });
+async function foto(sessao: Sessao, jid: string): Promise<string | null> {
+  const s = ligado(sessao);
   let url: string | undefined;
   try {
-    url = (await sock.profilePictureUrl(jid, "image", 10_000)) ?? (await sock.profilePictureUrl(jid, "preview", 10_000));
+    url = (await s.profilePictureUrl(jid, "image", 10_000)) ?? (await s.profilePictureUrl(jid, "preview", 10_000));
   } catch (e) {
     const codigo = Number((e as { data?: unknown }).data ?? (e as { output?: { statusCode?: number } }).output?.statusCode);
     if ([401, 403, 404].includes(codigo)) return null;
@@ -387,9 +455,9 @@ async function foto(jid: string): Promise<string | null> {
 }
 
 /** Conta comercial e selo: o WhatsApp responde o nome registrado e o nível ("high" é o selo de verificada). */
-async function comercialDe(jid: string): Promise<{ comercial: string | null; verificado: boolean }> {
+async function comercialDe(sessao: Sessao, jid: string): Promise<{ comercial: string | null; verificado: boolean }> {
   const nada = { comercial: null, verificado: false };
-  const s = sock!;
+  const s = ligado(sessao);
   const telefone = jid.endsWith("@lid") ? await telefoneDoLid(s, jid) : digitos(jid.split("@")[0]!);
   if (!telefone) return nada;
   const consulta = new USyncQuery().withContext("interactive").withMode("query").withUser(new USyncUser().withId(`${telefone}@s.whatsapp.net`));
@@ -410,52 +478,51 @@ async function comercialDe(jid: string): Promise<{ comercial: string | null; ver
 }
 
 /** O recado ("Disponível", frase…). null = não tem ou esconde. */
-async function recadoDe(jid: string): Promise<string | null> {
-  const r = await sock?.fetchStatus(jid).catch(() => null);
+async function recadoDe(sessao: Sessao, jid: string): Promise<string | null> {
+  const r = await sessao.sock?.fetchStatus(jid).catch(() => null);
   const s = (r?.[0] as { status?: { status?: string | null } } | undefined)?.status?.status;
   return s?.trim().slice(0, 300) || null;
 }
 
 /** Vai para a agenda do WhatsApp e, por ele, para a do celular. */
-async function salvarContato(jid: string, nome: string) {
-  if (!sock || estado !== "conectado") throw new HttpError(409, { motivo: "desconectado" });
-  const telefone = jid.endsWith("@lid") ? await telefoneDoLid(sock, jid) : digitos(jid.split("@")[0]!);
+async function salvarContato(sessao: Sessao, jid: string, nome: string) {
+  const s = ligado(sessao);
+  const telefone = jid.endsWith("@lid") ? await telefoneDoLid(s, jid) : digitos(jid.split("@")[0]!);
   if (!telefone) throw new HttpError(422, { motivo: "sem_telefone" });
   const pnJid = `${telefone}@s.whatsapp.net`;
-  const lidJid = jid.endsWith("@lid") ? jid : ((await sock.signalRepository.lidMapping.getLIDForPN(pnJid).catch(() => null)) ?? undefined);
-  await sock.addOrEditContact(pnJid, { fullName: nome, firstName: nome.split(" ")[0], lidJid, saveOnPrimaryAddressbook: true });
+  const lidJid = jid.endsWith("@lid") ? jid : ((await s.signalRepository.lidMapping.getLIDForPN(pnJid).catch(() => null)) ?? undefined);
+  await s.addOrEditContact(pnJid, { fullName: nome, firstName: nome.split(" ")[0], lidJid, saveOnPrimaryAddressbook: true });
 }
 
-async function repassar(s: WASocket, m: WAMessage) {
+async function repassar(sessao: Sessao, s: WASocket, m: WAMessage) {
   const jid = m.key.remoteJid;
   const id = m.key.id;
   if (!jid || !id) return;
   if (!pessoa(jid)) return;
-  if (m.key.fromMe && enviados.has(id)) return;
+  if (m.key.fromMe && sessao.enviados.has(id)) return;
   // Não abriu (falta a chave): o WhatsApp costuma mandar de novo. Se não mandar, a conversa mostra que existiu.
   if (!m.message && m.messageStubType === proto.WebMessageInfo.StubType.CIPHERTEXT && !(m.key as { isViewOnce?: boolean }).isViewOnce) {
-    clearTimeout(esperando.get(id));
-    esperando.set(id, setTimeout(() => { esperando.delete(id); void soAviso(s, false, m.key, m.pushName ?? null, Number(m.messageTimestamp ?? 0)); }, ESPERA_CHAVE));
+    clearTimeout(sessao.esperando.get(id));
+    sessao.esperando.set(id, setTimeout(() => { sessao.esperando.delete(id); void soAviso(sessao, s, false, m.key, m.pushName ?? null, Number(m.messageTimestamp ?? 0)); }, ESPERA_CHAVE));
     return;
   }
   const hd = copiaEmHd(m.message);
   if (hd) {
-    const base64 = await baixar(s, m, hd.arquivo).catch((e) => { console.error("[whatsapp] a versão em HD não baixou:", e instanceof Error ? e.message : e); return null; });
-    if (base64) await avisarApp("/api/whatsapp/baileys/historico", { midia: { id: hd.de, hd: true, tipo: hd.arquivo.tipo, mime: hd.arquivo.mime, base64 } }, 3);
+    const base64 = await baixar(s, m, hd.arquivo).catch((e) => { console.error(`[whatsapp:${sessao.id}] a versão em HD não baixou:`, e instanceof Error ? e.message : e); return null; });
+    if (base64) await avisarApp(sessao.id, "/api/whatsapp/baileys/historico", { midia: { id: hd.de, hd: true, tipo: hd.arquivo.tipo, mime: hd.arquivo.mime, base64 } }, 3);
     return;
   }
   const conteudo = ler(m);
   if (!conteudo) return;
-  clearTimeout(esperando.get(id));
-  esperando.delete(id);
-  if (conteudo.tipo === "desconhecida") console.warn(`[whatsapp] tipo de mensagem novo: ${Object.keys(m.message ?? {}).join(", ")}`);
+  clearTimeout(sessao.esperando.get(id));
+  sessao.esperando.delete(id);
+  if (conteudo.tipo === "desconhecida") console.warn(`[whatsapp:${sessao.id}] tipo de mensagem novo: ${Object.keys(m.message ?? {}).join(", ")}`);
   const telefone = await telefoneDo(s, m);
   const ts = Number(m.messageTimestamp ?? 0);
-  // Arquivo: baixa aqui e manda junto, para a Garimpo guardar (e transcrever, se for áudio).
   const arquivo = conteudo.tipo === "vista_unica" ? null : arquivoDa(m.message);
   let base64: string | null = null;
-  if (arquivo) base64 = await baixar(s, m, arquivo).catch((e) => { console.error(`[whatsapp] não consegui baixar (${arquivo.tipo}):`, e instanceof Error ? e.message : e); return null; });
-  await avisarApp("/api/whatsapp/baileys", {
+  if (arquivo) base64 = await baixar(s, m, arquivo).catch((e) => { console.error(`[whatsapp:${sessao.id}] não consegui baixar (${arquivo.tipo}):`, e instanceof Error ? e.message : e); return null; });
+  await avisarApp(sessao.id, "/api/whatsapp/baileys", {
     id,
     jid: jidNormalizedUser(jid),
     telefone,
@@ -465,7 +532,7 @@ async function repassar(s: WASocket, m: WAMessage) {
     tipo: conteudo.tipo,
     cartao: "cartao" in conteudo ? conteudo.cartao : undefined,
     vistaUnica: conteudo.tipo === "vista_unica",
-    ...extrasDa(m),
+    ...extrasDa(sessao, m),
     audio: base64 && arquivo?.tipo === "audio" ? { base64, mimetype: arquivo.mime } : null,
     midia: base64 && arquivo && arquivo.tipo !== "audio" ? { base64, tipo: arquivo.tipo, mime: arquivo.mime } : null,
     em: ts > 0 ? new Date(ts * 1000).toISOString() : new Date().toISOString(),
@@ -474,55 +541,55 @@ async function repassar(s: WASocket, m: WAMessage) {
 
 type NomeDe = { jid: string; telefone: string | null; nome: string; agenda: boolean };
 
-function nomesDe(contatos: Contact[]): NomeDe[] {
+function nomesDe(sessao: Sessao, contatos: Contact[]): NomeDe[] {
   return contatos.flatMap((c) => {
     const nome = c.name || c.verifiedName || c.notify;
     if (!c.id || !nome || isJidGroup(c.id)) return [];
     const jid = jidNormalizedUser(c.id);
-    return [{ jid, telefone: jid.endsWith("@lid") ? (c.phoneNumber ? digitos(c.phoneNumber.split("@")[0]!) : (telefones.get(jid) ?? null)) : digitos(jid.split("@")[0]!), nome, agenda: !!c.name }];
+    return [{ jid, telefone: jid.endsWith("@lid") ? (c.phoneNumber ? digitos(c.phoneNumber.split("@")[0]!) : (sessao.telefones.get(jid) ?? null)) : digitos(jid.split("@")[0]!), nome, agenda: !!c.name }];
   });
 }
 
 /** Um lote por vez e na ordem: o Garimpo grava com calma e os nomes chegam depois das conversas. */
-function levarHistorico({ conversas, nomes }: { conversas: ConversaAntiga[]; nomes: NomeDe[] }) {
+function levarHistorico(sessao: Sessao, { conversas, nomes }: { conversas: ConversaAntiga[]; nomes: NomeDe[] }) {
   const completar = async (itens: { jid: string; telefone: string | null }[]) => {
-    for (const x of itens) if (!x.telefone && sock && x.jid.endsWith("@lid")) x.telefone = await telefoneDoLid(sock, x.jid);
+    for (const x of itens) if (!x.telefone && sessao.sock && x.jid.endsWith("@lid")) x.telefone = await telefoneDoLid(sessao.sock, x.jid);
   };
   const mandar = (corpo: { conversas?: ConversaAntiga[]; nomes?: NomeDe[] }, depois?: () => void) => {
-    lotesNaFila += 1;
-    filaHistorico = filaHistorico.then(async () => {
+    sessao.lotesNaFila += 1;
+    sessao.filaHistorico = sessao.filaHistorico.then(async () => {
       await completar([...(corpo.conversas ?? []), ...(corpo.nomes ?? [])]);
-      if (await avisarApp("/api/whatsapp/baileys/historico", corpo)) depois?.();
-      lotesNaFila -= 1;
+      if (await avisarApp(sessao.id, "/api/whatsapp/baileys/historico", corpo)) depois?.();
+      sessao.lotesNaFila -= 1;
     });
   };
-  // Lote pelo tamanho: 25 conversas curtas ou poucas longas, para caber no tempo do pedido.
   for (let i = 0; i < conversas.length; ) {
     const lote = [conversas[i++]!];
     for (let n = lote[0]!.mensagens.length; lote.length < 25 && i < conversas.length && n + conversas[i]!.mensagens.length <= 1500; ) {
       n += conversas[i]!.mensagens.length;
       lote.push(conversas[i++]!);
     }
-    mandar({ conversas: lote }, () => { for (const c of lote) trazidas.add(c.telefone ?? c.jid); });
+    mandar({ conversas: lote }, () => { for (const c of lote) sessao.trazidas.add(c.telefone ?? c.jid); });
   }
   for (let i = 0; i < nomes.length; i += 500) mandar({ nomes: nomes.slice(i, i + 500) });
 }
 
-/** POST na Garimpo com o token; tenta de novo por até ~2 min se ela estiver fora. */
-async function avisarApp(caminho: string, corpo: unknown, tentativasMax = 6) {
+/** POST na Garimpo com o token e a conta; tenta de novo por até ~2 min se ela estiver fora. */
+async function avisarApp(contaId: string, caminho: string, corpo: Record<string, unknown>, tentativasMax = 6) {
+  const payload = JSON.stringify({ ...corpo, contaId });
   for (let i = 0; i < tentativasMax; i++) {
     try {
       const r = await fetch(`${APP_URL}${caminho}`, {
         method: "POST",
-        headers: { "content-type": "application/json", "x-whatsapp-token": TOKEN },
-        body: JSON.stringify(corpo),
+        headers: { "content-type": "application/json", "x-whatsapp-token": TOKEN, "x-whatsapp-conta": contaId },
+        body: payload,
         signal: AbortSignal.timeout(60_000),
       });
       if (r.ok || (r.status >= 400 && r.status < 500)) return r.ok;
     } catch { /* Garimpo fora do ar: tenta de novo */ }
     if (i + 1 < tentativasMax) await dorme(2_000 * 2 ** i);
   }
-  if (tentativasMax > 1) console.error(`[whatsapp] não consegui avisar a Garimpo (${caminho})`);
+  if (tentativasMax > 1) console.error(`[whatsapp:${contaId}] não consegui avisar a Garimpo (${caminho})`);
   return false;
 }
 
@@ -530,16 +597,14 @@ async function avisarApp(caminho: string, corpo: unknown, tentativasMax = 6) {
 // Envio
 // ---------------------------------------------------------------------------
 
-/** Variantes de um número BR: com e sem o nono dígito do celular. */
+/** Variantes de um número: com e sem o nono dígito (BR), 1 (MX) ou 9 (AR). */
 function variantes(telefone: string): string[] {
   const d = digitos(telefone).replace(/^0+/, "");
-  // O painel sempre manda com o código do país: 11 dígitos podem ser dos Estados Unidos.
   if (!/^\d{8,15}$/.test(d)) return [];
   const com9 = d.match(/^55(\d{2})9(\d{8})$/);
   if (com9) return [d, `55${com9[1]}${com9[2]}`];
   const sem9 = d.match(/^55(\d{2})([6-9]\d{7})$/);
   if (sem9) return [d, `55${sem9[1]}9${sem9[2]}`];
-  // México (com e sem o 1) e Argentina (com e sem o 9).
   const mx = d.match(/^521?(\d{10})$/);
   if (mx) return [...new Set([d, `52${mx[1]}`, `521${mx[1]}`])];
   const ar = d.match(/^549?(\d{10})$/);
@@ -547,11 +612,10 @@ function variantes(telefone: string): string[] {
   return [d];
 }
 
-async function verificar(telefone: string): Promise<{ jid: string } | null> {
-  if (!sock || estado !== "conectado") throw new HttpError(409, { motivo: "desconectado" });
+async function verificar(sessao: Sessao, telefone: string): Promise<{ jid: string } | null> {
+  const s = ligado(sessao);
   for (const v of variantes(telefone)) {
-    // A consulta falhar não é "não tem WhatsApp": avisa, para tentar de novo depois.
-    const r = await sock.onWhatsApp(v).catch(() => { throw new HttpError(503, { motivo: "consulta_falhou" }); });
+    const r = await s.onWhatsApp(v).catch(() => { throw new HttpError(503, { motivo: "consulta_falhou" }); });
     const achado = r?.find((x) => x.exists);
     if (achado) return { jid: achado.jid };
   }
@@ -560,8 +624,7 @@ async function verificar(telefone: string): Promise<{ jid: string } | null> {
 
 type Extras = { citar?: { id: string; deMim: boolean; texto: string } | null; encaminhada?: boolean };
 
-/** Manda e devolve o id. Citar só precisa da chave e do texto que aparece na caixinha. */
-async function mandar(s: WASocket, jid: string, conteudo: AnyMessageContent, x: Extras = {}) {
+async function mandar(sessao: Sessao, s: WASocket, jid: string, conteudo: AnyMessageContent, x: Extras = {}) {
   const r = await s.sendMessage(
     jid,
     (x.encaminhada ? { ...conteudo, contextInfo: { isForwarded: true, forwardingScore: 1 } } : conteudo) as AnyMessageContent,
@@ -569,56 +632,51 @@ async function mandar(s: WASocket, jid: string, conteudo: AnyMessageContent, x: 
   );
   const id = r?.key.id;
   if (!id) throw new HttpError(502, { motivo: "envio_sem_id" });
-  enviados.add(id);
-  if (enviados.size > 5_000) enviados.delete(enviados.values().next().value!);
+  sessao.enviados.add(id);
+  if (sessao.enviados.size > 5_000) sessao.enviados.delete(sessao.enviados.values().next().value!);
   return { id, jid: r.key.remoteJid ?? jid, em: new Date().toISOString() };
 }
 
-const ligado = () => {
-  if (!sock || estado !== "conectado") throw new HttpError(409, { motivo: "desconectado" });
-  return sock;
+const ligado = (sessao: Sessao) => {
+  if (!sessao.sock || sessao.estado !== "conectado") throw new HttpError(409, { motivo: "desconectado" });
+  return sessao.sock;
 };
 
-async function enviarMidia(d: z.infer<typeof midiaSchema>) {
-  const s = ligado();
+async function enviarMidia(sessao: Sessao, d: z.infer<typeof midiaSchema>) {
+  const s = ligado(sessao);
   const dados = Buffer.from(d.base64, "base64");
   const caption = d.legenda || undefined;
   const conteudo: AnyMessageContent = d.tipo === "imagem" ? { image: dados, caption, mimetype: d.mimetype } : d.tipo === "video" ? { video: dados, caption, mimetype: d.mimetype } : { document: dados, caption, mimetype: d.mimetype, fileName: d.nome };
-  return mandar(s, d.jid, conteudo, d);
+  return mandar(sessao, s, d.jid, conteudo, d);
 }
 
-async function enviar(jid: string, texto: string, x: Extras) {
-  if (!sock || estado !== "conectado") throw new HttpError(409, { motivo: "desconectado" });
-  const s = sock;
-  // "Digitando…" por um tempo proporcional ao texto (2–8 s), como uma pessoa.
-  await digitar(jid, "digitando").catch(() => {});
+async function enviar(sessao: Sessao, jid: string, texto: string, x: Extras) {
+  const s = ligado(sessao);
+  await digitar(sessao, jid, "digitando").catch(() => {});
   await dorme(Math.min(8_000, 2_000 + texto.length * 40));
   await s.sendPresenceUpdate("paused", jid).catch(() => {});
-  return mandar(s, jid, { text: texto }, x);
+  return mandar(sessao, s, jid, { text: texto }, x);
 }
 
-/** Entra num grupo pelo código do convite. Só roda quando a pessoa clica no painel. */
-async function entrarNoGrupo(codigo: string): Promise<{ resultado: "entrou" | "ja_estava" | "aguardando" }> {
-  if (!sock || estado !== "conectado") throw new HttpError(409, { motivo: "desconectado" });
+async function entrarNoGrupo(sessao: Sessao, codigo: string): Promise<{ resultado: "entrou" | "ja_estava" | "aguardando" }> {
+  const s = ligado(sessao);
   try {
-    return { resultado: (await sock.groupAcceptInvite(codigo)) ? "entrou" : "aguardando" };
+    return { resultado: (await s.groupAcceptInvite(codigo)) ? "entrou" : "aguardando" };
   } catch (e) {
     const status = (e as { output?: { statusCode?: number }; data?: unknown }).data ?? (e as { output?: { statusCode?: number } }).output?.statusCode;
     if (Number(status) === 409) return { resultado: "ja_estava" };
-    console.error("[whatsapp] não entrou no grupo:", e instanceof Error ? e.message : e);
+    console.error(`[whatsapp:${sessao.id}] não entrou no grupo:`, e instanceof Error ? e.message : e);
     throw new HttpError(422, { motivo: "convite_recusado" });
   }
 }
 
-/** Nota de voz: "gravando…" por um tempo e envia como PTT (o círculo azul do WhatsApp). */
-async function enviarAudio(jid: string, base64: string, mimetype: string, x: Extras) {
-  if (!sock || estado !== "conectado") throw new HttpError(409, { motivo: "desconectado" });
-  const s = sock;
+async function enviarAudio(sessao: Sessao, jid: string, base64: string, mimetype: string, x: Extras) {
+  const s = ligado(sessao);
   const audio = Buffer.from(base64, "base64");
-  await digitar(jid, "gravando").catch(() => {});
+  await digitar(sessao, jid, "gravando").catch(() => {});
   await dorme(Math.min(9_000, 2_500 + audio.length / 4));
   await s.sendPresenceUpdate("paused", jid).catch(() => {});
-  return mandar(s, jid, { audio, mimetype: mimetype.includes("ogg") ? "audio/ogg; codecs=opus" : mimetype, ptt: true }, x);
+  return mandar(sessao, s, jid, { audio, mimetype: mimetype.includes("ogg") ? "audio/ogg; codecs=opus" : mimetype, ptt: true }, x);
 }
 
 // ---------------------------------------------------------------------------
@@ -688,86 +746,97 @@ async function tratar(req: http.IncomingMessage, res: http.ServerResponse) {
   if (req.method === "GET" && url.pathname === "/saude") return responder(res, 200, { ok: true });
   if (!autorizado(req)) return responder(res, 401, { motivo: "nao_autorizado" });
 
-  if (req.method === "GET" && url.pathname === "/estado") return responder(res, 200, { versao: VERSAO, estado, qr, numero, historico: { conversas: trazidas.size, chegando: lotesNaFila > 0 } });
+  if (req.method === "GET" && url.pathname === "/estados") {
+    const contas: Record<string, ReturnType<typeof resumoSessao>> = {};
+    for (const [id, s] of sessoes) contas[id] = resumoSessao(s);
+    return responder(res, 200, { versao: VERSAO, contas });
+  }
+
+  const sessao = sessaoDe(contaDoPedido(req, url));
+
+  if (req.method === "GET" && url.pathname === "/estado") return responder(res, 200, { versao: VERSAO, ...resumoSessao(sessao) });
   if (req.method === "POST" && url.pathname === "/conectar") {
-    await conectar();
-    return responder(res, 200, { estado, qr, numero });
+    await conectar(sessao);
+    return responder(res, 200, resumoSessao(sessao));
   }
   if (req.method === "POST" && url.pathname === "/desconectar") {
-    await desconectar();
-    return responder(res, 200, { estado, qr, numero });
+    await desconectar(sessao);
+    return responder(res, 200, resumoSessao(sessao));
+  }
+  if (req.method === "POST" && url.pathname === "/remover") {
+    await remover(sessao);
+    return responder(res, 200, { ok: true });
   }
   if (req.method === "POST" && url.pathname === "/verificar") {
     const { telefone } = validar(verificarSchema, await lerJson(req));
-    return responder(res, 200, { achado: await verificar(telefone) });
+    return responder(res, 200, { achado: await verificar(sessao, telefone) });
   }
   if (req.method === "POST" && url.pathname === "/enviar") {
     const { jid, texto, ...x } = validar(enviarSchema, await lerJson(req));
-    return responder(res, 200, await enviar(jid, texto, x));
+    return responder(res, 200, await enviar(sessao, jid, texto, x));
   }
-  if (req.method === "POST" && url.pathname === "/enviar-midia") return responder(res, 200, await enviarMidia(validar(midiaSchema, await lerJson(req, MAX_ARQUIVO_BYTES))));
+  if (req.method === "POST" && url.pathname === "/enviar-midia") return responder(res, 200, await enviarMidia(sessao, validar(midiaSchema, await lerJson(req, MAX_ARQUIVO_BYTES))));
   if (req.method === "POST" && url.pathname === "/reagir") {
     const r = validar(reagirSchema, await lerJson(req));
-    await ligado().sendMessage(r.jid, { react: { text: r.emoji, key: { remoteJid: r.jid, id: r.id, fromMe: r.deMim } } });
+    await ligado(sessao).sendMessage(r.jid, { react: { text: r.emoji, key: { remoteJid: r.jid, id: r.id, fromMe: r.deMim } } });
     return responder(res, 200, { ok: true });
   }
   if (req.method === "POST" && url.pathname === "/editar") {
     const r = validar(editarSchema, await lerJson(req));
-    await ligado().sendMessage(r.jid, { text: r.texto, edit: { remoteJid: r.jid, id: r.id, fromMe: r.deMim } });
+    await ligado(sessao).sendMessage(r.jid, { text: r.texto, edit: { remoteJid: r.jid, id: r.id, fromMe: r.deMim } });
     return responder(res, 200, { ok: true });
   }
   if (req.method === "POST" && url.pathname === "/apagar") {
     const r = validar(refSchema, await lerJson(req));
-    await ligado().sendMessage(r.jid, { delete: { remoteJid: r.jid, id: r.id, fromMe: r.deMim } });
+    await ligado(sessao).sendMessage(r.jid, { delete: { remoteJid: r.jid, id: r.id, fromMe: r.deMim } });
     return responder(res, 200, { ok: true });
   }
   if (req.method === "POST" && url.pathname === "/lidas") {
     const r = validar(lidasSchema, await lerJson(req));
-    await ligado().readMessages(r.ids.map((id) => ({ remoteJid: r.jid, id, fromMe: false })));
+    await ligado(sessao).readMessages(r.ids.map((id) => ({ remoteJid: r.jid, id, fromMe: false })));
     return responder(res, 200, { ok: true });
   }
   if (req.method === "POST" && url.pathname === "/acompanhar") {
-    await acompanhar(validar(perfilSchema, await lerJson(req)).jid);
+    await acompanhar(sessao, validar(perfilSchema, await lerJson(req)).jid);
     return responder(res, 200, { ok: true });
   }
   if (req.method === "POST" && url.pathname === "/digitar") {
     const { jid, oque } = validar(perfilSchema.extend({ oque: z.enum(["digitando", "gravando", "parou"]) }), await lerJson(req));
-    await digitar(jid, oque);
+    await digitar(sessao, jid, oque);
     return responder(res, 200, { ok: true });
   }
   if (req.method === "POST" && url.pathname === "/recusar-ligacao") {
     const r = validar(recusarSchema, await lerJson(req));
-    await ligado().rejectCall(r.id, r.de);
+    await ligado(sessao).rejectCall(r.id, r.de);
     return responder(res, 200, { ok: true });
   }
   if (req.method === "POST" && url.pathname === "/entrar-grupo") {
     const { codigo } = validar(grupoSchema, await lerJson(req));
-    return responder(res, 200, await entrarNoGrupo(codigo));
+    return responder(res, 200, await entrarNoGrupo(sessao, codigo));
   }
   if (req.method === "POST" && url.pathname === "/perfil") {
     const { jid } = validar(perfilSchema, await lerJson(req));
-    return responder(res, 200, { base64: await foto(jid), ...(await comercialDe(jid)), recado: await recadoDe(jid) });
+    return responder(res, 200, { base64: await foto(sessao, jid), ...(await comercialDe(sessao, jid)), recado: await recadoDe(sessao, jid) });
   }
   if (req.method === "POST" && url.pathname === "/bloquear") {
     const { jid, bloquear } = validar(perfilSchema.extend({ bloquear: z.boolean() }), await lerJson(req));
-    await ligado().updateBlockStatus(jid, bloquear ? "block" : "unblock");
+    await ligado(sessao).updateBlockStatus(jid, bloquear ? "block" : "unblock");
     return responder(res, 200, { ok: true });
   }
   if (req.method === "POST" && url.pathname === "/contato") {
     const { jid, nome } = validar(contatoSchema, await lerJson(req));
-    await salvarContato(jid, nome);
+    await salvarContato(sessao, jid, nome);
     return responder(res, 200, { ok: true });
   }
   // O celular responde depois, por messaging-history.set.
   if (req.method === "POST" && url.pathname === "/antigas") {
     const r = validar(antigasSchema, await lerJson(req));
-    if (!sock || estado !== "conectado") throw new HttpError(409, { motivo: "desconectado" });
-    await sock.fetchMessageHistory(r.quantas, { remoteJid: r.jid, id: r.id, fromMe: r.deMim }, new Date(r.em).getTime());
+    await ligado(sessao).fetchMessageHistory(r.quantas, { remoteJid: r.jid, id: r.id, fromMe: r.deMim }, new Date(r.em).getTime());
     return responder(res, 200, { ok: true });
   }
   if (req.method === "POST" && url.pathname === "/enviar-audio") {
     const { jid, base64, mimetype, ...x } = validar(audioSchema, await lerJson(req, MAX_ARQUIVO_BYTES));
-    return responder(res, 200, await enviarAudio(jid, base64, mimetype, x));
+    return responder(res, 200, await enviarAudio(sessao, jid, base64, mimetype, x));
   }
   return responder(res, 404, { motivo: "rota_inexistente" });
 }
@@ -781,16 +850,30 @@ const server = http.createServer((req, res) => {
 });
 server.headersTimeout = 30_000;
 
+async function iniciarSessoesSalvas() {
+  await migrarSessaoLegada();
+  let entradas: import("node:fs").Dirent[] = [];
+  try { entradas = await fs.readdir(SESSAO_DIR, { withFileTypes: true }); } catch { return; }
+  for (const e of entradas) {
+    if (!e.isDirectory() || !CONTA_RE.test(e.name)) continue;
+    const s = sessaoDe(e.name);
+    if (await temSessaoSalva(s.dir)) void conectar(s);
+  }
+}
+
 server.listen(PORT, HOST, async () => {
   console.log(`[whatsapp] ouvindo em http://${HOST}:${PORT} · Garimpo em ${APP_URL}`);
   if (!TOKEN) console.warn("[whatsapp] WHATSAPP_TOKEN não definido: todas as rotas com token responderão 401.");
-  if (await temSessaoSalva()) void conectar();
+  await iniciarSessoesSalvas();
 });
 
 async function desligar() {
   desligando = true;
   server.close();
-  sock?.end(undefined);
+  for (const s of sessoes.values()) {
+    clearTimeout(s.relogioOnline);
+    s.sock?.end(undefined);
+  }
   process.exit(0);
 }
 process.on("SIGINT", desligar);

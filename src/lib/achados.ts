@@ -3,7 +3,9 @@ import "server-only";
 import { cidadeMaisPerto } from "@/lib/cidades";
 import { db } from "@/lib/db";
 import { paisAtual, type Pais } from "@/lib/i18n";
-import { digitosTelefone, nomeNormalizado, type Lugar, type ResultadoRastro } from "@/lib/rastro";
+import { digitosTelefone, melhorAvaliacoes, melhorSite, nomeNormalizado, type Lugar, type ResultadoRastro } from "@/lib/rastro";
+import { enriquecerNegocio } from "@/lib/negocios";
+import { extrairInstagram } from "@/lib/site";
 
 /**
  * Memória do Rastro: toda busca fica guardada com todos os lugares que trouxe,
@@ -84,18 +86,33 @@ export async function guardarBusca(entrada: { termo: string; cidade: string; pai
     if (ex) {
       id = ex.id;
       if (vistos.has(id)) continue;
+      const avaliacoes = melhorAvaliacoes(ex.avaliacoes, l.totalAvaliacoes);
+      const nota =
+        l.nota != null && (ex.nota == null || (l.totalAvaliacoes ?? 0) > (ex.avaliacoes ?? -1))
+          ? l.nota
+          : ex.nota;
+      const site = melhorSite(ex.site, l.site);
+      const instagram = ex.instagram ?? l.instagram ?? extrairInstagram(l.site) ?? extrairInstagram(ex.site);
+      const foto = ex.foto ?? l.foto ?? null;
+      const placeId = ex.placeId && !ex.placeId.startsWith("osm:") ? ex.placeId : l.placeId ?? ex.placeId;
+      const categoria = ex.categoria ?? l.categoria;
+      const endereco = ex.endereco ?? l.endereco;
+      const telefone = ex.telefone ?? l.telefone;
+      const linkMaps = ex.linkMaps?.includes("/maps/place/") ? ex.linkMaps : l.linkMaps ?? ex.linkMaps;
       await db.achado.update({
         where: { id },
         data: {
           // Dado novo completa o antigo; nunca apaga o que já se sabia.
-          placeId: ex.placeId && !ex.placeId.startsWith("osm:") ? ex.placeId : l.placeId ?? ex.placeId,
-          categoria: ex.categoria ?? l.categoria,
-          endereco: ex.endereco ?? l.endereco,
-          telefone: ex.telefone ?? l.telefone,
-          site: l.site ?? ex.site,
-          nota: l.nota ?? ex.nota,
-          avaliacoes: l.totalAvaliacoes ?? ex.avaliacoes,
-          linkMaps: ex.linkMaps?.includes("/maps/place/") ? ex.linkMaps : l.linkMaps ?? ex.linkMaps,
+          placeId,
+          categoria,
+          endereco,
+          telefone,
+          site,
+          instagram,
+          foto,
+          nota,
+          avaliacoes,
+          linkMaps,
           latitude: ex.latitude ?? coords.latitude,
           longitude: ex.longitude ?? coords.longitude,
           fontes: juntarCsv(ex.fontes, l.fontes),
@@ -103,6 +120,21 @@ export async function guardarBusca(entrada: { termo: string; cidade: string; pai
           ultimaVez: agora,
         },
       });
+      if (ex.negocioId) {
+        await enriquecerNegocio(ex.negocioId, {
+          placeId,
+          categoria,
+          endereco,
+          telefone,
+          site,
+          instagram,
+          foto,
+          nota,
+          avaliacoes,
+          linkMaps,
+          cidade: cidadeLugar,
+        });
+      }
     } else {
       novos++;
       const criado = await db.achado.create({
@@ -116,6 +148,8 @@ export async function guardarBusca(entrada: { termo: string; cidade: string; pai
           endereco: l.endereco,
           telefone: l.telefone,
           site: l.site,
+          instagram: l.instagram ?? extrairInstagram(l.site),
+          foto: l.foto ?? null,
           nota: l.nota,
           avaliacoes: l.totalAvaliacoes,
           linkMaps: l.linkMaps,
@@ -138,7 +172,7 @@ export async function guardarBusca(entrada: { termo: string; cidade: string; pai
 
 /** Liga achados aos negócios da esteira (pelo placeId ou pelo telefone). Barato: só olha os ainda sem ligação. */
 export async function ligarNaEsteira() {
-  const soltos = await db.achado.findMany({ where: { negocioId: null }, select: { id: true, placeId: true, telefone: true, pais: true }, take: 2000, orderBy: { ultimaVez: "desc" } });
+  const soltos = await db.achado.findMany({ where: { negocioId: null }, take: 2000, orderBy: { ultimaVez: "desc" } });
   if (!soltos.length) return;
   const negocios = await db.negocio.findMany({
     // Sem lista de ids na consulta: o SQLite aceita no máximo 999 parâmetros, e a memória do Rastro passa disso.
@@ -150,8 +184,47 @@ export async function ligarNaEsteira() {
   for (const n of negocios) for (const t of [n.telefone, n.whatsapp]) { const d = digitosTelefone(t, n.pais ?? "BR"); if (d) porTel.set(d, n.id); }
   for (const s of soltos) {
     const negocioId = (s.placeId && porPlace.get(s.placeId)) || (digitosTelefone(s.telefone, s.pais) && porTel.get(digitosTelefone(s.telefone, s.pais)!)) || null;
-    if (negocioId) await db.achado.update({ where: { id: s.id }, data: { negocioId } });
+    if (negocioId) {
+      await db.achado.update({ where: { id: s.id }, data: { negocioId } });
+      await enriquecerNegocio(negocioId, {
+        placeId: s.placeId,
+        categoria: s.categoria,
+        endereco: s.endereco,
+        telefone: s.telefone,
+        site: s.site,
+        instagram: s.instagram,
+        foto: s.foto,
+        nota: s.nota,
+        avaliacoes: s.avaliacoes,
+        linkMaps: s.linkMaps,
+        cidade: s.cidade,
+      });
+    }
   }
+}
+
+/** Backfill local: propaga dados mais ricos já salvos em Achado para os Negocio vinculados. */
+export async function sincronizarAchadosComNegocios(): Promise<{ verificados: number; atualizados: number }> {
+  const achados = await db.achado.findMany({ where: { negocioId: { not: null } } });
+  let atualizados = 0;
+  for (const a of achados) {
+    if (!a.negocioId) continue;
+    const mudou = await enriquecerNegocio(a.negocioId, {
+      placeId: a.placeId,
+      categoria: a.categoria,
+      endereco: a.endereco,
+      telefone: a.telefone,
+      site: a.site,
+      instagram: a.instagram,
+      foto: a.foto,
+      nota: a.nota,
+      avaliacoes: a.avaliacoes,
+      linkMaps: a.linkMaps,
+      cidade: a.cidade,
+    });
+    if (mudou) atualizados++;
+  }
+  return { verificados: achados.length, atualizados };
 }
 
 /** Quando um lugar entra na esteira pela tela, já liga o achado. */

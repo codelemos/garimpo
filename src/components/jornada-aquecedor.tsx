@@ -9,7 +9,7 @@ const ICONES: Record<string, LucideIcon> = { quieto: MoonStar, foto: Camera, con
 export type EtapaJornada = { id: string; nome: string; quando: string; estado: "feita" | "agora" | "depois" | "sempre"; travada: boolean; tarefas: { id: string; texto: string }[] };
 
 /** A jornada em leque: a etapa escolhida abre e as outras viram abas coloridas. */
-export function JornadaAquecedor({ etapas, feitos, inicial, marcar }: { etapas: EtapaJornada[]; feitos: string[]; inicial: number; marcar: (tarefa: string, feito: boolean) => Promise<void> }) {
+export function JornadaAquecedor({ etapas, feitos, inicial, marcar, contaId }: { etapas: EtapaJornada[]; feitos: string[]; inicial: number; marcar: (tarefa: string, feito: boolean, contaId?: string | null) => Promise<void>; contaId?: string | null }) {
   const [aberta, setAberta] = useState(inicial);
   const [, iniciar] = useTransition();
   const [marcados, trocar] = useOptimistic(feitos, (atual: string[], t: string) => (atual.includes(t) ? atual.filter((x) => x !== t) : [...atual, t]));
@@ -47,7 +47,7 @@ export function JornadaAquecedor({ etapas, feitos, inicial, marcar }: { etapas: 
                           onClick={() =>
                             iniciar(async () => {
                               trocar(t.id);
-                              await marcar(t.id, !ok);
+                              await marcar(t.id, !ok, contaId);
                             })
                           }
                         >

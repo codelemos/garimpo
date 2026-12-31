@@ -16,7 +16,7 @@ function coordinates(url: string): { latitude?: number; longitude?: number } {
   return Number.isFinite(latitude) && Number.isFinite(longitude) ? { latitude, longitude } : {};
 }
 
-type Raw = { title: string; labels: string[]; website: string | null; category: string | null; body: string };
+type Raw = { title: string; labels: string[]; website: string | null; photo: string | null; category: string | null; body: string };
 
 /**
  * Lê o painel do lugar numa única ida ao navegador. Antes eram dezenas de chamadas (uma por botão) e cada campo
@@ -27,8 +27,9 @@ export async function extractVisibleBusinessData(page: Page, base: { segment: st
     const title = document.querySelector("h1")?.textContent?.trim() || "";
     const labels = Array.from(document.querySelectorAll("button[aria-label], a[aria-label]"), el => el.getAttribute("aria-label") || "").filter(Boolean).slice(0, 400);
     const site = document.querySelector('a[data-item-id="authority"], a[aria-label^="Site:" i], a[aria-label^="Website:" i], a[aria-label^="Sitio web:" i]') as HTMLAnchorElement | null;
+    const photo = (document.querySelector('button[jsaction*="heroHeaderImage"] img, img[src*="googleusercontent.com/p/"], img[src*="lh5.googleusercontent.com"], img[src*="lh3.googleusercontent.com"]') as HTMLImageElement | null)?.src || null;
     const category = document.querySelector('button[jsaction*="category"], [aria-label*="Categor" i]')?.textContent?.trim() || null;
-    return { title, labels, website: site?.href || null, category, body: (document.body.innerText || "").slice(0, 12000) };
+    return { title, labels, website: site?.href || null, photo, category, body: (document.body.innerText || "").slice(0, 12000) };
   }).catch(() => null);
   if (!raw?.title) return null;
   const pick = (patterns: RegExp[]) => { for (const p of patterns) { const hit = raw.labels.find(l => p.test(l)); if (hit) return clean(hit); } };
@@ -37,7 +38,7 @@ export async function extractVisibleBusinessData(page: Page, base: { segment: st
   const mapsUrl = page.url().includes("/maps/place/") ? page.url() : base.mapsUrl;
   return {
     companyName: raw.title, segment: base.segment, locality: base.locality, region: base.region || undefined, country: base.country,
-    phone: pick([/^Telefone:/i, /^Phone:/i, /^Teléfono:/i]), website: raw.website || undefined, address: pick([/^Endereço:/i, /^Address:/i, /^Dirección:/i]),
+    phone: pick([/^Telefone:/i, /^Phone:/i, /^Teléfono:/i]), website: raw.website || undefined, photoUrl: raw.photo || undefined, address: pick([/^Endereço:/i, /^Address:/i, /^Dirección:/i]),
     rating: nota(ratingMatch?.[1]), reviewsCount: quantos(reviewsMatch?.[1]),
     externalSource: "google-maps-browser", externalId: externalId(mapsUrl) || externalId(base.mapsUrl), mapsUrl, ...coordinates(mapsUrl),
     category: raw.category || undefined, operational: !/Fechado permanentemente|Permanently closed|Cerrado (?:permanente|definitiva)mente/i.test(raw.body),
